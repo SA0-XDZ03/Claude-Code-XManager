@@ -1,0 +1,14 @@
+{
+  "name": "claude-code-manager-gui",
+  "version": "1.0.0",
+  "description": "Local dashboard to manage Claude Code plugins, skills, marketplaces, chats and workspaces",
+  "main": "server/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "reset-access": "node server/index.js --reset-access"
+  },
+  "engines": { "node": ">=20" },
+  "license": "MIT"
+}

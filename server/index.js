@@ -1,0 +1,251 @@
+#!/usr/bin/env node
+/** Claude Code Manager — local dashboard server. Binds to 127.0.0.1 only. */
+const http = require('http');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const P = require('./lib/paths');
+const auth = require('./lib/auth');
+const audit = require('./lib/audit');
+const jobs = require('./lib/jobs');
+const plugins = require('./lib/plugins');
+const skills = require('./lib/skills');
+const chats = require('./lib/chats');
+const claudeai = require('./lib/claudeai');
+const workspaces = require('./lib/workspaces');
+const security = require('./lib/security');
+const secops = require('./lib/secops');
+const fsu = require('./lib/fsutil');
+const { httpError } = fsu;
+
+const HOST = process.env.CCM_HOST || '127.0.0.1';
+const PORT = Number(process.env.CCM_PORT || 4317);
+const PUBLIC = path.join(__dirname, '..', 'public');
+
+/* ---------------- helpers ---------------- */
+function send(res, status, body, headers = {}) {
+  const isBuf = Buffer.isBuffer(body) || typeof body === 'string';
+  res.writeHead(status, { 'Content-Type': isBuf ? 'text/plain; charset=utf-8' : 'application/json', 'Cache-Control': 'no-store', ...headers });
+  res.end(isBuf ? body : JSON.stringify(body));
+}
+async function readBody(req, limit) {
+  const chunks = []; let size = 0;
+  for await (const c of req) { size += c.length; if (size > limit) throw httpError(413, 'Request too large'); chunks.push(c); }
+  return Buffer.concat(chunks);
+}
+async function json(req) { const b = await readBody(req, 5 * 1024 * 1024); if (!b.length) return {}; try { return JSON.parse(b); } catch { throw httpError(400, 'Invalid JSON'); } }
+
+/** Destructive actions require the client to echo the target name back (typed confirmation). */
+function confirm(body, expected) {
+  if (auth.getPolicy().requireConfirmForDestructive && body.confirm !== expected) throw httpError(428, `Type "${expected}" to confirm`);
+}
+
+/* ---------------- routes ---------------- */
+const routes = [];
+const r = (method, pattern, role, handler) => routes.push({ method, re: new RegExp(`^${pattern}$`), role, handler });
+
+// Session
+r('GET', '/api/me', null, async ({ session }) => session ? { user: session.user, role: session.role, orgName: session.orgName, plan: session.plan, policy: auth.getPolicy() } : { user: null });
+r('GET', '/api/auth/claude/status', null, async () => auth.publicStatus());
+
+// Overview
+r('GET', '/api/overview', 'viewer', async () => {
+  const [avail, inst, mk, sk, ws, ch, ai, trash] = await Promise.all([
+    plugins.listAvailable({ limit: 0 }).catch(() => ({ total: 0 })), plugins.listInstalled().catch(() => []), plugins.listMarketplaces().catch(() => []), skills.list(), workspaces.list(), chats.list(), claudeai.list(), fsu.listTrash(),
+  ]);
+  return {
+    plugins: { installed: new Set(inst.map(p => p.id)).size, instances: inst.length, enabled: inst.filter(p => p.enabled).length, userScope: inst.filter(p => p.scope === 'user').length },
+    marketplaces: { total: mk.length, unhealthy: mk.filter(m => !m.healthy).length, available: avail.total },
+    skills: { user: sk.filter(s => s.scope === 'user').length, project: sk.filter(s => s.scope === 'project').length, plugin: sk.filter(s => s.scope === 'plugin').length, problems: sk.filter(s => s.problems.length && !s.readOnly).length, disabled: sk.filter(s => !s.enabled).length },
+    workspaces: { total: ws.filter(w => w.registered).length, missing: ws.filter(w => w.registered && !w.exists).length, orphans: ws.filter(w => w.orphan).length },
+    chats: { claudeCode: ch.length, claudeAi: ai.length, totalCost: ch.reduce((a, c) => a + (c.cost || 0), 0) },
+    recentChats: ch.slice(0, 6), recentAudit: (await audit.read(8)), trash: trash.length,
+  };
+});
+
+// Plugins
+r('GET', '/api/plugins', 'viewer', async ({ query }) => plugins.listInstalled(query.get('refresh') === '1'));
+r('GET', '/api/plugins/available', 'viewer', async ({ query }) => plugins.listAvailable({ q: query.get('q') || '', marketplace: query.get('marketplace') || '', limit: Number(query.get('limit') || 100), offset: Number(query.get('offset') || 0) }));
+r('GET', '/api/plugins/detail', 'viewer', async ({ query }) => plugins.detail(query.get('id'), query.get('installPath')));
+r('POST', '/api/plugins/install', 'operator', async ({ body, session }) => plugins.install(session, body));
+r('POST', '/api/plugins/update', 'operator', async ({ body, session }) => plugins.update(session, body));
+r('POST', '/api/plugins/enable', 'operator', async ({ body, session }) => plugins.setEnabled(session, { ...body, enabled: true }));
+r('POST', '/api/plugins/disable', 'operator', async ({ body, session }) => plugins.setEnabled(session, { ...body, enabled: false }));
+r('POST', '/api/plugins/repair', 'operator', async ({ body, session }) => plugins.repair(session, body));
+r('POST', '/api/plugins/validate', 'operator', async ({ body, session }) => plugins.validate(session, body));
+r('POST', '/api/plugins/uninstall', 'admin', async ({ body, session }) => { confirm(body, body.id); return plugins.uninstall(session, body); });
+
+// Marketplaces
+r('GET', '/api/marketplaces', 'viewer', async () => plugins.listMarketplaces());
+r('POST', '/api/marketplaces/add', 'operator', async ({ body, session }) => plugins.addMarketplace(session, body));
+r('POST', '/api/marketplaces/update', 'operator', async ({ body, session }) => plugins.updateMarketplace(session, body));
+r('POST', '/api/marketplaces/repair', 'operator', async ({ body, session }) => plugins.repairMarketplace(session, body));
+r('POST', '/api/marketplaces/remove', 'admin', async ({ body, session }) => { confirm(body, body.name); return plugins.removeMarketplace(session, body); });
+
+// Skills
+r('GET', '/api/skills', 'viewer', async () => skills.list());
+r('GET', '/api/skills/one', 'viewer', async ({ query }) => query.get('scope') === 'plugin' ? skills.getPluginSkill(query.get('path')) : skills.get({ scope: query.get('scope'), projectPath: query.get('projectPath'), name: query.get('name') }));
+r('POST', '/api/skills/scan', 'viewer', async ({ body }) => {
+  if (body.scope === 'plugin') { await skills.getPluginSkill(body.path); return security.scan(body.path, { kind: 'skill' }); }
+  return skills.scan(body);
+});
+r('POST', '/api/skills/create', 'operator', async ({ body, session }) => { const s = await skills.create(body); await audit.log(session, 'skill.create', s.path); return s; });
+r('POST', '/api/skills/save', 'operator', async ({ body, session }) => { const s = await skills.save(body); await audit.log(session, 'skill.edit', s.path); return s; });
+r('POST', '/api/skills/toggle', 'operator', async ({ body, session }) => { const s = await skills.setEnabled(body); await audit.log(session, body.enabled ? 'skill.enable' : 'skill.disable', body.key); return s; });
+r('POST', '/api/skills/repair', 'operator', async ({ body, session }) => { const s = await skills.repair(body); await audit.log(session, 'skill.repair', body.name, 'ok', s.fixes.join('; ')); return s; });
+r('POST', '/api/skills/install', 'operator', async ({ body, session }) => { const s = await skills.installFrom(session, body); await audit.log(session, 'skill.install', body.source, 'ok', JSON.stringify(s.map(x => `${x.name}:${x.status}`))); return s; });
+r('POST', '/api/skills/update', 'operator', async ({ body, session }) => { const s = await skills.updateSkill(session, body); await audit.log(session, 'skill.update', body.name); return s; });
+r('POST', '/api/skills/delete', 'admin', async ({ body, session }) => { confirm(body, body.name); const id = await skills.remove(body); await audit.log(session, 'skill.delete', body.name, 'ok', `trash:${id}`); return { trashId: id }; });
+
+// Claude Code chats
+r('GET', '/api/chats', 'viewer', async ({ query }) => chats.list({ project: query.get('project') || '', q: query.get('q') || '' }));
+r('GET', '/api/chats/one', 'viewer', async ({ query }) => chats.get(query.get('slug'), query.get('id')));
+r('GET', '/api/chats/export', 'viewer', async ({ query, res }) => {
+  const c = await chats.get(query.get('slug'), query.get('id'));
+  const md = query.get('format') !== 'json';
+  send(res, 200, md ? chats.toMarkdown(c) : JSON.stringify(c, null, 2), { 'Content-Type': md ? 'text/markdown; charset=utf-8' : 'application/json', 'Content-Disposition': `attachment; filename="chat-${c.id}.${md ? 'md' : 'json'}"` });
+});
+r('POST', '/api/chats/rename', 'operator', async ({ body, session }) => { await chats.rename(body.slug, body.id, body.title); await audit.log(session, 'chat.rename', body.id); return { ok: true }; });
+r('POST', '/api/chats/delete', 'admin', async ({ body, session }) => { confirm(body, 'delete'); const t = await chats.remove(body.slug, body.id); await audit.log(session, 'chat.delete', body.id, 'ok', `trash:${t}`); return { trash: t }; });
+
+// claude.ai chats
+r('GET', '/api/claudeai', 'viewer', async ({ query }) => claudeai.list({ q: query.get('q') || '' }));
+r('GET', '/api/claudeai/one', 'viewer', async ({ query }) => claudeai.get(query.get('id')));
+r('GET', '/api/claudeai/export', 'viewer', async ({ query, res }) => {
+  const id = query.get('id');
+  if (id) {
+    const c = await claudeai.get(id);
+    const md = query.get('format') !== 'json';
+    return send(res, 200, md ? chats.toMarkdown(c) : JSON.stringify(c, null, 2), { 'Content-Type': md ? 'text/markdown; charset=utf-8' : 'application/json', 'Content-Disposition': `attachment; filename="claudeai-${id}.${md ? 'md' : 'json'}"` });
+  }
+  send(res, 200, JSON.stringify(await claudeai.rawAll(), null, 2), { 'Content-Type': 'application/json', 'Content-Disposition': 'attachment; filename="claudeai-conversations.json"' });
+});
+r('POST', '/api/claudeai/import', 'operator', async ({ req, query, session }) => {
+  const buf = await readBody(req, 1024 * 1024 * 1024);
+  if (!buf.length) throw httpError(400, 'Empty upload');
+  return claudeai.importBuffer(buf, { filename: (query.get('filename') || 'upload').slice(0, 200), session });
+});
+r('POST', '/api/claudeai/rename', 'operator', async ({ body, session }) => { await claudeai.rename(body.id, body.title); await audit.log(session, 'claudeai.rename', body.id); return { ok: true }; });
+r('POST', '/api/claudeai/delete', 'admin', async ({ body, session }) => { confirm(body, 'delete'); const n = await claudeai.remove(body.ids || []); await audit.log(session, 'claudeai.delete', `${n} conversations`); return { removed: n }; });
+r('GET', '/api/claudeai/sync', 'viewer', async () => claudeai.getSync());
+r('POST', '/api/claudeai/sync', 'operator', async ({ body, session }) => { const s = await claudeai.setSync(body); await audit.log(session, 'claudeai.sync.config', s.folder, 'ok', `enabled=${s.enabled} every ${s.intervalMin}m`); return s; });
+r('POST', '/api/claudeai/sync/run', 'operator', async ({ session }) => claudeai.syncNow(session));
+
+// Workspaces
+r('GET', '/api/workspaces', 'viewer', async () => workspaces.list());
+r('GET', '/api/workspaces/one', 'viewer', async ({ query }) => workspaces.get(query.get('path')));
+r('POST', '/api/workspaces/create', 'operator', async ({ body, session }) => {
+  if (!auth.getPolicy().allowProjectFolderCreate) throw httpError(403, 'Workspace creation disabled by policy');
+  const w = await workspaces.create(body); await audit.log(session, 'workspace.create', w.path); return w;
+});
+r('POST', '/api/workspaces/save', 'operator', async ({ body, session }) => { await workspaces.saveFile(body.path, body.file, body.content); await audit.log(session, 'workspace.edit', `${body.path} ${body.file}`); return { ok: true }; });
+r('POST', '/api/workspaces/trust', 'admin', async ({ body, session }) => { await workspaces.setTrust(body.path, body.trusted); await audit.log(session, body.trusted ? 'workspace.trust' : 'workspace.untrust', body.path); return { ok: true }; });
+r('POST', '/api/workspaces/delete', 'admin', async ({ body, session }) => {
+  if (!['forget', 'history', 'both'].includes(body.mode)) throw httpError(400, 'mode must be forget, history or both');
+  confirm(body, body.path ? path.basename(body.path) : body.slug);
+  const out = await workspaces.remove(body); await audit.log(session, `workspace.delete.${body.mode}`, body.path || body.slug); return out;
+});
+
+// Jobs
+r('GET', '/api/jobs', 'viewer', async () => jobs.list());
+r('GET', '/api/jobs/(?<id>[a-f0-9]+)', 'viewer', async ({ params }) => { const j = jobs.get(params.id); if (!j) throw httpError(404, 'No such job'); return j; });
+
+// Security: users, policy, audit, trash, backups
+r('GET', '/api/security/users', 'admin', async () => auth.listUsers());
+r('POST', '/api/security/users', 'admin', async ({ body, session }) => { const u = await auth.createUser(body.email, body.role, session.user); await audit.log(session, 'account.add', u.email, 'ok', u.role); return u; });
+r('POST', '/api/security/users/update', 'admin', async ({ body, session }) => { const u = await auth.updateUser(body.email, body); await audit.log(session, 'account.role', body.email, 'ok', body.role); return u; });
+r('POST', '/api/security/users/delete', 'admin', async ({ body, session }) => { confirm(body, body.email); await auth.deleteUser(body.email, session.user); await audit.log(session, 'account.remove', body.email); return { ok: true }; });
+r('GET', '/api/security/policy', 'viewer', async () => auth.getPolicy());
+r('POST', '/api/security/policy', 'admin', async ({ body, session }) => { const p = await auth.setPolicy(body); await audit.log(session, 'policy.update', JSON.stringify(body)); return p; });
+r('GET', '/api/security/audit', 'viewer', async ({ query }) => audit.read(Number(query.get('limit') || 500)));
+r('GET', '/api/security/posture', 'viewer', async ({ query }) => secops.posture({ force: query.get('refresh') === '1' }));
+r('GET', '/api/security/item', 'viewer', async ({ query }) => secops.detail(query.get('id'), query.get('refresh') === '1'));
+r('GET', '/api/security/report', 'viewer', async ({ query, res }) => {
+  const { item, markdown } = await secops.report(query.get('id'));
+  if (query.get('format') === 'json') { const d = await secops.detail(query.get('id')); return send(res, 200, JSON.stringify(d, null, 2), { 'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename="security-${item.name.replace(/[^\w.-]+/g, '_')}.json"` }); }
+  send(res, 200, markdown, { 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Disposition': `attachment; filename="security-${item.name.replace(/[^\w.-]+/g, '_')}.md"` });
+});
+r('POST', '/api/security/review', 'operator', async ({ body, session }) => { const rv = await secops.setReview(session, body); await audit.log(session, `security.review.${body.status}`, body.id, 'ok', body.note); return rv; });
+r('GET', '/api/trash', 'viewer', async () => fsu.listTrash());
+r('POST', '/api/trash/restore', 'operator', async ({ body, session }) => { const m = await fsu.restoreTrash(body.id); await audit.log(session, 'trash.restore', m.original); return m; });
+r('POST', '/api/trash/purge', 'admin', async ({ body, session }) => { confirm(body, 'purge'); await fsu.purgeTrash(body.id); await audit.log(session, 'trash.purge', body.id); return { ok: true }; });
+
+/* ---------------- server ---------------- */
+const MIME = { '.woff2': 'font/woff2', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+const SEC_HEADERS = {
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; font-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+};
+
+async function serveStatic(req, res, pathname) {
+  const file = path.join(PUBLIC, pathname === '/' ? 'index.html' : pathname);
+  if (!file.startsWith(PUBLIC + path.sep)) return send(res, 404, 'Not found');
+  try {
+    const data = await fsp.readFile(file);
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', ...SEC_HEADERS });
+    res.end(data);
+  } catch { send(res, 404, 'Not found'); }
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // DNS-rebinding guard: only accept our own host names.
+  const host = (req.headers.host || '').split(':')[0];
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(host) && HOST === '127.0.0.1') return send(res, 421, 'Misdirected request');
+  if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url.pathname);
+
+  try {
+    const session = await auth.sessionFromReq(req);
+    if (req.method !== 'GET') {
+      // CSRF: require our custom header (not sendable cross-site without CORS) and same-origin Origin if present.
+      if (req.headers['x-ccm'] !== '1') throw httpError(403, 'Missing CSRF header');
+      const origin = req.headers.origin;
+      if (origin && new URL(origin).host !== req.headers.host) throw httpError(403, 'Cross-origin request blocked');
+    }
+    if (url.pathname === '/api/auth/claude' && req.method === 'POST') {
+      try {
+        const s = await auth.loginWithClaude();
+        await audit.log(s, 'signin.claude', s.user, 'ok', `${s.orgName || ''} ${s.plan || ''}`.trim());
+        return send(res, 200, { user: s.user, role: s.role }, { 'Set-Cookie': `ccm_sid=${s.sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` });
+      } catch (e) {
+        await audit.log(null, 'signin.claude', '?', 'denied', e.message);
+        if (e.needsClaudeLogin) return send(res, 401, { error: e.message, needsClaudeLogin: true });
+        throw e;
+      }
+    }
+    if (url.pathname === '/api/logout' && req.method === 'POST') {
+      if (session) auth.logout(session.sid);
+      return send(res, 200, { ok: true }, { 'Set-Cookie': 'ccm_sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' });
+    }
+    for (const rt of routes) {
+      if (rt.method !== req.method) continue;
+      const m = rt.re.exec(url.pathname);
+      if (!m) continue;
+      if (rt.role) auth.require(session, rt.role);
+      const isUpload = url.pathname === '/api/claudeai/import';
+      const body = req.method === 'POST' && !isUpload ? await json(req) : {};
+      const out = await rt.handler({ req, res, body, query: url.searchParams, params: m.groups || {}, session });
+      if (!res.headersSent) send(res, 200, out === undefined ? { ok: true } : out);
+      return;
+    }
+    send(res, 404, { error: 'Unknown endpoint' });
+  } catch (e) {
+    if (!e.status) console.error(e);
+    if (!res.headersSent) send(res, e.status || 500, { error: e.message || 'Server error' });
+  }
+});
+
+(async () => {
+  if (process.argv.includes('--reset-access')) {
+    await auth.resetAccess();
+    console.log('Access reset: the next Claude account to sign in becomes the admin. Restart the dashboard if it is running.');
+    process.exit(0);
+  }
+  const { bootstrap } = await auth.loadConfig();
+  await claudeai.startAutoSync();
+  plugins.warm();
+  server.listen(PORT, HOST, () => {
+    console.log(`\n  Claude Code Manager → http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+    console.log(bootstrap ? '  First run: click “Sign in with Claude” — your Claude account becomes the admin.\n' : '  Sign in with Claude. Locked out? Run `npm run reset-access`.\n');
+  });
+})();

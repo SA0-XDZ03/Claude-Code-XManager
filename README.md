@@ -1,0 +1,455 @@
+<div align="center">
+
+<img src="public/favicon.svg" width="72" height="72" alt="Claude Code Manager logo">
+
+# Claude Code Manager
+
+**One local dashboard for everything Claude Code installs and remembers.**
+Plugins, skills, marketplaces, chats and workspaces: browse, install, update, repair and remove them from one place. You sign in with your Claude account.
+
+![Node](https://img.shields.io/badge/node-%E2%89%A520-387500?style=flat-square)
+![Dependencies](https://img.shields.io/badge/dependencies-0-5fbf00?style=flat-square)
+![Sign in](https://img.shields.io/badge/sign--in-Claude%20SSO-448d00?style=flat-square)
+![Runs on](https://img.shields.io/badge/runs-127.0.0.1%20only-2c5e00?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-204800?style=flat-square)
+
+[Quick start](#-quick-start) ·
+[Features](#-features) ·
+[Sign in with Claude](#-sign-in-with-claude) ·
+[claude.ai chats](#-claudeai-chats-import--auto-sync) ·
+[Security](#-security-model) ·
+[Configuration](#%EF%B8%8F-configuration) ·
+[API](#-http-api) ·
+[Troubleshooting](#-troubleshooting)
+
+</div>
+
+---
+
+## ✨ Highlights
+
+- **Full lifecycle management.** Install, update, repair, enable/disable and uninstall plugins, skills and marketplaces, at **user**, **project** or **local** scope.
+- **Sign in with Claude.** Single sign-on with the Claude account Claude Code already uses. There are no passwords and no tokens to copy.
+- **Three roles.** *viewer*, *operator* and *admin*, set per Claude account, with an optional same-organization restriction.
+- **Every chat in one place.** Search Claude Code sessions in full text, rename them, export them and resume them. Import your claude.ai conversations and keep them synced automatically from a folder.
+- **Workspace control.** Edit `CLAUDE.md`, `settings.json` and `.mcp.json`, change folder trust, and clean up old histories.
+- **Hard to break things by accident.** Deletes go to a trash you can restore from, config is backed up before every change, destructive actions need typed confirmation, and every action is audit-logged.
+- **Risk scan** of every skill and plugin: pipe-to-shell, credential access, permission bypass, hooks, MCP servers and more.
+- **No dependencies, no build step.** You need Node 20+ and the `claude` CLI. Fonts are bundled; nothing loads from a CDN.
+
+---
+
+## 🚀 Quick start
+
+```bash
+git clone <this-repo-url> Claude-Code-Manager-GUI
+cd Claude-Code-Manager-GUI
+npm start
+```
+
+Open **http://127.0.0.1:4317** and click **Sign in with Claude**. The first Claude account to sign in becomes the **admin**.
+
+> If Claude Code isn't signed in on this machine yet, the sign-in page asks you to run `claude auth login` (or `claude auth login --sso` for organization SSO). When you've done that, the page continues on its own.
+
+---
+
+## 📦 Requirements
+
+| Requirement | Version | Check |
+|---|---|---|
+| Node.js | **20 or newer** | `node -v` |
+| Claude Code CLI | any recent version | `claude --version` |
+| Signed-in Claude account | Claude subscription or Console | `claude auth status` |
+| git | only for installing skills from repos | `git --version` |
+
+Runs on **Linux**, **macOS** and **Windows via WSL2**.
+
+---
+
+## 🧰 Installation methods
+
+<details open>
+<summary><b>1. Clone and run (recommended)</b></summary>
+
+```bash
+git clone <this-repo-url> Claude-Code-Manager-GUI
+cd Claude-Code-Manager-GUI
+npm start              # production
+npm run dev            # auto-restarts when server files change
+```
+There is nothing to `npm install`: the project has zero dependencies.
+</details>
+
+<details>
+<summary><b>2. Download a ZIP</b></summary>
+
+Download the repository as a ZIP, extract it, then:
+```bash
+cd Claude-Code-Manager-GUI
+node server/index.js
+```
+</details>
+
+<details>
+<summary><b>3. Run in the background (systemd user service, Linux or WSL with systemd)</b></summary>
+
+```bash
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/claude-code-manager.service <<'EOF'
+[Unit]
+Description=Claude Code Manager dashboard
+
+[Service]
+WorkingDirectory=%h/Claude-Code-Manager-GUI
+ExecStart=/usr/bin/env node server/index.js
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now claude-code-manager
+journalctl --user -u claude-code-manager -f     # logs
+```
+Make sure `PATH` includes the folder that holds the `claude` binary (`which claude`).
+</details>
+
+<details>
+<summary><b>4. Quick background run (no service manager)</b></summary>
+
+```bash
+nohup npm start > ~/.claude-manager/server.log 2>&1 &
+```
+</details>
+
+<details>
+<summary><b>5. Shell alias</b></summary>
+
+```bash
+echo 'alias ccm="node ~/Claude-Code-Manager-GUI/server/index.js"' >> ~/.bashrc
+ccm
+```
+</details>
+
+**WSL users:** open `http://localhost:4317` in your Windows browser. WSL forwards localhost automatically.
+
+### Uninstall
+```bash
+systemctl --user disable --now claude-code-manager 2>/dev/null
+rm -rf ~/Claude-Code-Manager-GUI      # the app
+rm -rf ~/.claude-manager              # its data: access list, audit log, trash, backups, imported claude.ai chats
+```
+Uninstalling doesn't touch Claude Code or anything in `~/.claude`.
+
+---
+
+## ▶️ Running
+
+| Command | What it does |
+|---|---|
+| `npm start` | Start the dashboard on `http://127.0.0.1:4317` |
+| `npm run dev` | Start with auto-restart on server changes (`node --watch`) |
+| `npm run reset-access` | Clear the Claude-account access list. The next Claude sign-in becomes the admin. Restart the dashboard afterwards. |
+| `CCM_PORT=8080 npm start` | Use a different port |
+
+At startup the server loads the plugin catalog (about 15 seconds the first time) and caches it on disk, so later starts are instant.
+
+---
+
+## 🧩 Features
+
+### Overview
+A summary of your setup: plugin, skill, marketplace, chat and workspace counts, items that need repair, broken marketplaces, missing workspace folders, recent chats and recent dashboard activity.
+
+### 🔌 Plugins
+| Action | Details | Role |
+|---|---|---|
+| **Browse** | Search the full catalog from every marketplace (thousands of plugins), 50 per page | viewer |
+| **Install** | Choose a scope: **user** (all projects), **project** (shared through the repo) or **local** (this repo, just you) | operator |
+| **Details** | Version, scope, every place it's installed, MCP servers, component inventory (`claude plugin details`), manifest, size, health, security scan | viewer |
+| **Enable / Disable** | Per scope, with one toggle | operator |
+| **Update** | `claude plugin update` | operator |
+| **Repair** | Reinstalls in place and **keeps the plugin's saved data**. Use it when files or the manifest are missing. | operator |
+| **Validate** | `claude plugin validate` on the install folder | operator |
+| **Uninstall** | Optionally keep the plugin's data; requires typed confirmation | admin |
+
+Every plugin operation runs the real `claude plugin …` command as a **background job**. The job tray (bottom right) shows live output and the exit status.
+
+### ⭐ Skills
+| Action | Details | Role |
+|---|---|---|
+| **List** | User skills (`~/.claude/skills`), project skills (`<workspace>/.claude/skills`) and read-only skills bundled in plugins | viewer |
+| **Create** | Form with name, description, scope and instructions; writes a valid `SKILL.md` | operator |
+| **Edit** | Built-in `SKILL.md` editor. Frontmatter is checked and the previous version is kept as `SKILL.md.bak`. | operator |
+| **Install from source** | `owner/repo`, an HTTPS or git URL, or a local folder, with an optional sub-folder. Finds every `SKILL.md`, **risk-scans each one**, copies them in and records the source. | operator |
+| **Update** | `git pull` for git checkouts; otherwise reinstalls from the recorded source. The old copy goes to trash and comes back automatically if the update fails. | operator |
+| **Repair** | Adds missing frontmatter, fixes a name that doesn't match the folder, adds a placeholder description, renames a lone `.md` to `SKILL.md`, removes world-writable permissions | operator |
+| **Enable / Disable** | Writes `skillOverrides` in `~/.claude/settings.local.json`; plugin skills are included | operator |
+| **Security scan** | On demand, per skill | viewer |
+| **Delete** | Moves the folder to trash | admin |
+
+### 🏪 Marketplaces
+| Action | Details | Role |
+|---|---|---|
+| **List** | Source, plugin count, installed count, health, last update | viewer |
+| **Browse** | Click a marketplace to see its plugins and install them | viewer |
+| **Add** | `owner/repo`, a git or HTTPS URL, or a local path; declared at user, project or local scope | operator |
+| **Update** | One, or all at once | operator |
+| **Repair** | Updates it, or removes and re-adds it from its recorded source if the checkout is missing | operator |
+| **Remove** | Requires typed confirmation | admin |
+
+### 💬 Chats: Claude Code
+| Action | Details | Role |
+|---|---|---|
+| **Browse and search** | Every session in `~/.claude/projects`, filtered by workspace, with **full-text search across transcripts** | viewer |
+| **Read** | Full transcript with an optional view of tool calls and results; model, cost, git branch, linked PRs | viewer |
+| **Resume** | Copy the exact `cd … && claude --resume <id>` command | viewer |
+| **Rename** | Writes Claude Code's own `custom-title` record, so the new name also shows in `claude --resume` | operator |
+| **Export** | Markdown or JSON | viewer |
+| **Delete** | Moves the transcript and its side files to trash. Refuses if the session was active in the last 2 minutes. | admin |
+
+### 🌐 Chats: claude.ai (online)
+Import, auto-sync, search, read, rename locally, export (Markdown, JSON, or everything as one JSON file) and remove. See [claude.ai chats](#-claudeai-chats-import--auto-sync).
+
+### 📁 Workspaces
+| Action | Details | Role |
+|---|---|---|
+| **List** | Every folder Claude Code knows about: trust, git, config files, plugins, project skills, chat count, last activity. Flags folders that no longer exist and orphaned histories. | viewer |
+| **Create** | Creates the folder (inside your home directory), `CLAUDE.md` and `.claude/settings.json`, and registers it with Claude Code. Existing files are never overwritten. | operator |
+| **Edit files** | `CLAUDE.md`, `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`. JSON is validated before saving and a `.bak` is kept. | operator |
+| **Trust** | Toggle whether Claude Code skips the "trust this folder" prompt | admin |
+| **Remove** | **Forget** (unregister), **Delete history** (to trash), or **both**. The project folder itself is **never** deleted. | admin |
+
+### 🛡️ Security
+| Tab | What it does |
+|---|---|
+| **Accounts & roles** | The Claude accounts allowed to sign in and their roles; add, change or remove accounts |
+| **Risk scan** | Scans every user skill, project skill and installed plugin, scored low, medium or high, with each finding's file and line |
+| **Audit log** | Who did what, when, to what, and with what result |
+| **Trash** | Restore deleted skills, chats and workspace histories to their original location, or purge them permanently |
+| **Policy** | Typed confirmations, blocking high-risk skill installs, workspace-folder creation, same-organization restriction |
+
+---
+
+## 🔐 Sign in with Claude
+
+Access is **Claude-only**: there are no local passwords and no API tokens.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor You
+    participant UI as Dashboard (browser)
+    participant S as Dashboard server (127.0.0.1)
+    participant CC as Claude Code CLI
+    participant A as Anthropic (OAuth)
+
+    Note over CC,A: once per machine: claude auth login
+    CC->>A: OAuth sign-in in your browser
+    A-->>CC: Claude account session (stored by Claude Code)
+
+    You->>UI: Open dashboard
+    UI->>S: GET /api/auth/claude/status
+    S->>CC: claude auth status --json
+    CC-->>S: email · organization · plan
+    S-->>UI: "Continue as you@example.com"
+    You->>UI: Sign in with Claude
+    UI->>S: POST /api/auth/claude
+    S->>S: email on the access list? organization allowed?
+    S-->>UI: HttpOnly session cookie (12 h)
+    loop every minute
+        S->>CC: still signed in as the same account?
+    end
+```
+
+**How it works**
+
+1. Claude Code holds the Claude login. You create it with `claude auth login`, which uses Anthropic's own OAuth (or `--sso` for organization SSO).
+2. The dashboard asks Claude Code **which account** is signed in. It only reads the email, organization and plan; it never sees a password, cookie or token.
+3. That email must be on the dashboard's **access list**. The first account to sign in is added automatically as **admin**.
+4. The session is **re-checked every minute**. If Claude Code signs out or switches to a different account, the dashboard session ends too.
+
+**Roles**
+
+| Role | Can do |
+|---|---|
+| `viewer` | Browse everything, export chats, run security scans |
+| `operator` | Everything a viewer can, plus install, update, enable/disable, repair, create and edit, import chats, restore from trash |
+| `admin` | Everything an operator can, plus uninstall, delete, remove marketplaces, forget workspaces, change trust, purge trash, manage accounts and policy |
+
+**Adding people.** Go to **Security → Accounts & roles → Add Claude account**, enter their Claude email and pick a role. They sign in on this machine with their own Claude account (`claude auth login`), then click **Sign in with Claude**.
+
+**Organization lock.** Turn on **Policy → Restrict to my Claude organization** to accept only Claude accounts from the same organization as an admin.
+
+**Locked out?** Run `npm run reset-access` and restart. The next Claude account to sign in becomes the admin. Your data, trash and audit log are kept.
+
+> **Threat model, in plain words:** the dashboard trusts the Claude account signed in to Claude Code **for the OS user running the server**. Anyone who can already use your OS account can use Claude Code as you, and the dashboard doesn't change that. The server listens only on `127.0.0.1`. On a machine shared with other people, run it under your own OS account and don't expose the port.
+
+---
+
+## 🌐 claude.ai chats: import and auto-sync
+
+claude.ai has **no public API** for reading chat history. A "live" connection would mean storing your claude.ai session cookie and calling undocumented endpoints. That's insecure, against the terms of service, and breaks without warning, so this dashboard doesn't do it. It uses the **official data export** instead:
+
+1. On claude.ai, go to **Settings → Privacy → Export data**.
+2. Download the `.zip` from the email link.
+3. Either:
+   - **Import manually.** Drag the zip (or `conversations.json`) onto **Chats → claude.ai**.
+   - **Use auto-sync.** Turn it on, choose a folder to watch (default `~/Downloads`) and an interval. Any new claude.ai export that lands there is imported automatically.
+
+Imports **merge by conversation ID** and keep the newest copy, so importing the same export twice never creates duplicates. Renames are stored locally and survive re-imports. Imported data lives in `~/.claude-manager/claude-ai/` with file mode `600`. No claude.ai credentials are ever stored.
+
+---
+
+## 🛡️ Security model
+
+| Protection | How |
+|---|---|
+| **Local only** | Binds to `127.0.0.1`; requests with any other `Host` header are rejected (blocks DNS rebinding) |
+| **Authentication** | Sign in with Claude, re-checked every minute |
+| **Authorization** | Three roles checked on the server for every endpoint |
+| **CSRF** | Every write needs a custom `X-CCM` header, and cross-origin `Origin` headers are rejected. Cookies are `HttpOnly; SameSite=Strict`. |
+| **XSS** | A strict Content-Security-Policy (no inline scripts or styles); the UI never builds HTML from data |
+| **Injection** | Shell commands use argument arrays, never string concatenation; names, scopes, IDs and sources are validated; file paths are confined to their parent folder |
+| **Mistakes** | Typed confirmation for destructive actions; deletes go to trash; `~/.claude.json` and settings are backed up before every change; `.bak` copies are kept on edits |
+| **Accountability** | Every sign-in and change is recorded in `~/.claude-manager/audit.jsonl` |
+| **Supply chain** | Skills installed from a source are risk-scanned first; a policy can block high-risk installs |
+
+The **risk scan** is a heuristic static scan. It tells you what's worth reading; it can't prove a package is safe. Security-tooling plugins often score high because their documentation describes the attacks they defend against.
+
+---
+
+## ⚙️ Configuration
+
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `CCM_PORT` | `4317` | Port to listen on |
+| `CCM_HOST` | `127.0.0.1` | Interface to bind (keep it local) |
+| `CCM_DATA_DIR` | `~/.claude-manager` | Where the dashboard keeps its own data |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's config folder |
+| `CLAUDE_BIN` | `claude` | Path to the Claude Code CLI |
+
+### Where data lives
+
+| Path | Contents |
+|---|---|
+| `~/.claude-manager/config.json` | Access list (Claude emails and roles) and policy, mode `600` |
+| `~/.claude-manager/audit.jsonl` | Audit log |
+| `~/.claude-manager/trash/` | Restorable deletions |
+| `~/.claude-manager/backups/` | Timestamped copies of `~/.claude.json` and settings files |
+| `~/.claude-manager/claude-ai/` | Imported claude.ai conversations and auto-sync state |
+| `~/.claude-manager/catalog-cache.json` | Plugin catalog cache |
+
+---
+
+## 🎨 Design system
+
+- **Font:** [Figtree](https://github.com/erikdkennedy/figtree), a variable font bundled in `public/fonts` under the SIL OFL, with **Arial** as the fallback.
+- **Colors:** the `cffy` palette. Primary green `#5fbf00` → `#204800`, light surfaces `#f6ffe8` → `#b9beb3`, success `#12c233`, warning `#e09a00`, danger `#ec2622`, info `#1f93e6`. All tokens are defined at the top of `public/app.css`.
+- **Contrast:** text and buttons use the darker steps (for example `primary-a30` `#387500` behind white text) so they stay readable. `primary-a0` is the brand and highlight colour.
+- **Themes:** light, and a dark theme derived from the same palette. It follows your OS setting, or use the **Theme** toggle.
+
+---
+
+## 🔌 HTTP API
+
+Every endpoint is under `/api`. Writes are `POST` with a JSON body and need the `X-CCM: 1` header plus a signed-in session cookie.
+
+<details>
+<summary><b>Show all endpoints</b></summary>
+
+| Method | Path | Role | Purpose |
+|---|---|---|---|
+| GET | `/auth/claude/status` | none | Which Claude account is signed in on this machine |
+| POST | `/auth/claude` | none | Sign in with Claude |
+| POST | `/logout` | none | End the session |
+| GET | `/me` | none | Current user, role, plan, policy |
+| GET | `/overview` | viewer | Dashboard summary |
+| GET | `/plugins` · `/plugins/available` · `/plugins/detail` | viewer | Installed, catalog, details |
+| POST | `/plugins/install` · `update` · `enable` · `disable` · `repair` · `validate` | operator | Plugin jobs |
+| POST | `/plugins/uninstall` | admin | Uninstall |
+| GET | `/marketplaces` | viewer | List |
+| POST | `/marketplaces/add` · `update` · `repair` | operator | Manage |
+| POST | `/marketplaces/remove` | admin | Remove |
+| GET | `/skills` · `/skills/one` | viewer | List, read |
+| POST | `/skills/scan` | viewer | Risk scan |
+| POST | `/skills/create` · `save` · `toggle` · `repair` · `install` · `update` | operator | Manage |
+| POST | `/skills/delete` | admin | Move to trash |
+| GET | `/chats` · `/chats/one` · `/chats/export` | viewer | Claude Code sessions |
+| POST | `/chats/rename` | operator | Rename |
+| POST | `/chats/delete` | admin | Move to trash |
+| GET | `/claudeai` · `/claudeai/one` · `/claudeai/export` · `/claudeai/sync` | viewer | claude.ai chats |
+| POST | `/claudeai/import` (raw body) · `rename` · `sync` · `sync/run` | operator | Import and sync |
+| POST | `/claudeai/delete` | admin | Remove local copies |
+| GET | `/workspaces` · `/workspaces/one` | viewer | List, read |
+| POST | `/workspaces/create` · `save` | operator | Create, edit files |
+| POST | `/workspaces/trust` · `delete` | admin | Trust, remove |
+| GET | `/jobs` · `/jobs/:id` | viewer | Background jobs and output |
+| GET | `/security/users` | admin | Access list |
+| POST | `/security/users` · `users/update` · `users/delete` | admin | Manage accounts |
+| GET / POST | `/security/policy` | viewer / admin | Read / change policy |
+| GET | `/security/audit` · `/security/risk` | viewer | Audit log, risk scan |
+| GET | `/trash` | viewer | Trash contents |
+| POST | `/trash/restore` / `/trash/purge` | operator / admin | Restore / purge |
+
+</details>
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+    B[Browser UI<br/>public/app.js] -- fetch + cookie --> S[Node server<br/>server/index.js]
+    S --> AU[auth.js<br/>Claude SSO · roles]
+    S --> PL[plugins.js] --> CLI[(claude CLI)]
+    S --> SK[skills.js] --> FS[(~/.claude/skills<br/>project/.claude/skills)]
+    S --> CH[chats.js] --> PR[(~/.claude/projects)]
+    S --> CA[claudeai.js] --> ZIP[(claude.ai export .zip)]
+    S --> WS[workspaces.js] --> CJ[(~/.claude.json)]
+    S --> SEC[security.js · audit.js · trash]
+    AU --> CLI
+```
+
+```
+server/
+  index.js            HTTP server: routes, roles, CSRF, CSP, static files
+  lib/auth.js         Sign in with Claude, access list, sessions, policy
+  lib/plugins.js      plugins + marketplaces (claude CLI, cached catalog)
+  lib/skills.js       skills: create / edit / install / update / repair / enable
+  lib/chats.js        Claude Code transcripts: list / search / read / rename / delete
+  lib/claudeai.js     claude.ai export import + folder auto-sync
+  lib/workspaces.js   workspaces: list / create / edit / trust / remove
+  lib/security.js     risk scanner
+  lib/jobs.js         background CLI jobs
+  lib/audit.js        audit log
+  lib/fsutil.js       atomic writes, backups, trash, path safety, frontmatter
+  lib/zip.js          minimal zip reader for claude.ai exports
+public/
+  index.html · app.js · app.css · favicon.svg · fonts/
+```
+
+---
+
+## 🩺 Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| "Claude Code is not signed in on this machine" | Run `claude auth login` (or `--sso`). The sign-in page continues automatically. |
+| "…is not allowed to use this dashboard" | An admin needs to add that Claude email under **Security → Accounts & roles**. Locked out completely? Run `npm run reset-access` and restart. |
+| Signed out unexpectedly | Claude Code signed out or switched accounts. Sign in to Claude again. |
+| Plugin pages are slow the first time | The plugin catalog takes about 15 seconds to load the first time; after that it's cached. |
+| Workspace trust or registration change didn't stick | Claude Code rewrites `~/.claude.json` while it's running. Close Claude Code, make the change, then reopen it. A backup is in `~/.claude-manager/backups/`. |
+| Plugin or skill changes don't show up in Claude Code | Restart your Claude Code session, or run `/reload-plugins`. |
+| `claude: command not found` in jobs | Start the server with `CLAUDE_BIN=$(which claude)`, or fix `PATH` in your service file. |
+| Port already in use | `CCM_PORT=4318 npm start` |
+| Restore something I deleted | **Security → Trash → Restore** |
+
+---
+
+## 📄 License
+
+MIT for the code. Figtree is licensed under the SIL Open Font License 1.1 (`public/fonts/OFL.txt`).
+
+<div align="center"><sub>Not affiliated with Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.</sub></div>
