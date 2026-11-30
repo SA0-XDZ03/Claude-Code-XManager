@@ -34,7 +34,7 @@ Plugins, skills, marketplaces, chats and workspaces: browse, install, update, re
 - **Every chat in one place.** Search Claude Code sessions in full text, rename them, export them and resume them. Import your claude.ai conversations and keep them synced automatically from a folder.
 - **Workspace control.** Edit `CLAUDE.md`, `settings.json` and `.mcp.json`, change folder trust, and clean up old histories.
 - **Hard to break things by accident.** Deletes go to a trash you can restore from, config is backed up before every change, destructive actions need typed confirmation, and every action is audit-logged.
-- **Risk scan** of every skill and plugin: pipe-to-shell, credential access, permission bypass, hooks, MCP servers and more.
+- **Security operations dashboard**: an explainable risk score per skill and plugin, a STRIDE threat model, mappings to MITRE ATLAS, MITRE ATT&CK, OWASP Top 10 for LLM Apps (2025), OWASP Top 10, NIST SP 800-53, NIST CSF 2.0, NIST AI 600-1 and CWE, plus review tracking and Markdown/JSON reports.
 - **No dependencies, no build step.** You need Node 20+ and the `claude` CLI. Fonts are bundled; nothing loads from a CDN.
 
 ---
@@ -222,13 +222,41 @@ Import, auto-sync, search, read, rename locally, export (Markdown, JSON, or ever
 | **Remove** | **Forget** (unregister), **Delete history** (to trash), or **both**. The project folder itself is **never** deleted. | admin |
 
 ### 🛡️ Security
+
 | Tab | What it does |
 |---|---|
 | **Accounts & roles** | The Claude accounts allowed to sign in and their roles; add, change or remove accounts |
-| **Risk scan** | Scans every user skill, project skill and installed plugin, scored low, medium or high, with each finding's file and line |
+| **Posture** | Fleet view of every user skill, project skill and installed plugin: counts per risk level, review progress, STRIDE totals, OWASP LLM Top 10 coverage, MITRE ATLAS techniques observed, the most common findings, every hook that auto-runs and every remote MCP endpoint (with TLS status). Every bar is clickable and opens the filtered findings. |
+| **Findings** | Filterable table (risk, kind, review status, finding type, OWASP LLM ID, search). Click a row for the full report. |
 | **Audit log** | Who did what, when, to what, and with what result |
 | **Trash** | Restore deleted skills, chats and workspace histories to their original location, or purge them permanently |
-| **Policy** | Typed confirmations, blocking high-risk skill installs, workspace-folder creation, same-organization restriction |
+| **Policy** | Typed confirmations, blocking high- and critical-risk skill installs, workspace-folder creation, same-organization restriction |
+
+**Item report** (click any item; also linked from every plugin and skill drawer):
+
+| Tab | Answers |
+|---|---|
+| **Summary** | The score on a gauge with the thresholds, why it got this rating in plain sentences, what the package can do (files, scripts, hooks, MCP servers, network, Bash), each hook's event and command, each MCP server's transport and TLS, provenance (marketplace, version, commit) |
+| **How the score works** | Every point, line by line: factor, evidence (`file:line`), base weight × context multiplier = points, and the total |
+| **Findings** | One card per finding type: severity, why it matters, how to fix it, framework tags (click to open the official page), and every occurrence with its execution context |
+| **Threat model** | STRIDE threats TM-01…TM-09 with likelihood × impact heat map, a trust-boundary diagram, scenario, evidence, mitigations and mappings for each |
+| **Frameworks** | Every ATLAS / ATT&CK / OWASP / NIST / CWE / STRIDE item the package maps to and what triggered it |
+| **Files** | The full inventory (that's what "112 files" means): each file's context, type, size, exec / world-writable flags, matches and points; filter by context |
+| **Review** | Record *accepted*, *mitigated* or *needs action* with a note; disable the plugin/skill; download the report as Markdown or JSON |
+
+#### How a score is calculated (method v3)
+
+```
+score = capability points + Σ over finding types ( rule weight × context multiplier of its strongest occurrence )
+```
+
+- **Capabilities** — hooks `min(20, 10 + 2×events)`, remote MCP `8` each (max 16), local MCP `5` each (max 10), scripts `⌈n/2⌉` (max 15), Bash pre-approved `5`.
+- **Each finding type counts once**, by its strongest occurrence. 40 matches of the same pattern don't make something 40× riskier; the other matches are shown as evidence.
+- **Context multipliers** — hook code `1.0`, config `1.0`, scripts `0.8`, instructions (SKILL.md, agents, commands) `0.7`, other files `0.4`, tests `0.2`, docs `0.15`.
+- **Mentions are discounted** (`× 0.35`): patterns inside strings or comments in code, and Markdown that *describes* attacks (detection lists, examples introduced by "e.g.", "flag", "malicious"…, and code fences in files that catalogue attacks). Security tools quote the attacks they detect; this stops them looking like malware. Cue words are only read from prose, never from URLs or code spans.
+- **Levels** — low `< 20` · medium `20–49` · high `50–79` · critical `≥ 80`.
+- **Severity floor** — a critical behaviour (pipe-to-shell, hidden payload, SSH keys, home deletion…) in hook code, scripts, config or instructions, not discounted as a mention, is never rated below **high**.
+- Reviews remember the score and method version; when either changes the review is marked **changed since review**.
 
 ---
 
@@ -314,9 +342,9 @@ Imports **merge by conversation ID** and keep the newest copy, so importing the 
 | **Injection** | Shell commands use argument arrays, never string concatenation; names, scopes, IDs and sources are validated; file paths are confined to their parent folder |
 | **Mistakes** | Typed confirmation for destructive actions; deletes go to trash; `~/.claude.json` and settings are backed up before every change; `.bak` copies are kept on edits |
 | **Accountability** | Every sign-in and change is recorded in `~/.claude-manager/audit.jsonl` |
-| **Supply chain** | Skills installed from a source are risk-scanned first; a policy can block high-risk installs |
+| **Supply chain** | Skills installed from a source are risk-scanned first; a policy can block high/critical installs; every package gets a threat model and framework mapping |
 
-The **risk scan** is a heuristic static scan. It tells you what's worth reading; it can't prove a package is safe. Security-tooling plugins often score high because their documentation describes the attacks they defend against.
+The **security scan** is a static, explainable heuristic. It tells you what's worth reading and why; it can't prove a package is safe, and a low score is not a guarantee. Every point traces back to a file and line, so you can verify it.
 
 ---
 
@@ -340,6 +368,7 @@ The **risk scan** is a heuristic static scan. It tells you what's worth reading;
 | `~/.claude-manager/backups/` | Timestamped copies of `~/.claude.json` and settings files |
 | `~/.claude-manager/claude-ai/` | Imported claude.ai conversations and auto-sync state |
 | `~/.claude-manager/catalog-cache.json` | Plugin catalog cache |
+| `~/.claude-manager/security-reviews.json` | Security review decisions (status, note, who, when, score at review) |
 
 ---
 
@@ -373,7 +402,7 @@ Every endpoint is under `/api`. Writes are `POST` with a JSON body and need the 
 | POST | `/marketplaces/add` · `update` · `repair` | operator | Manage |
 | POST | `/marketplaces/remove` | admin | Remove |
 | GET | `/skills` · `/skills/one` | viewer | List, read |
-| POST | `/skills/scan` | viewer | Risk scan |
+| POST | `/skills/scan` | viewer | Security scan of one skill |
 | POST | `/skills/create` · `save` · `toggle` · `repair` · `install` · `update` | operator | Manage |
 | POST | `/skills/delete` | admin | Move to trash |
 | GET | `/chats` · `/chats/one` · `/chats/export` | viewer | Claude Code sessions |
@@ -389,7 +418,11 @@ Every endpoint is under `/api`. Writes are `POST` with a JSON body and need the 
 | GET | `/security/users` | admin | Access list |
 | POST | `/security/users` · `users/update` · `users/delete` | admin | Manage accounts |
 | GET / POST | `/security/policy` | viewer / admin | Read / change policy |
-| GET | `/security/audit` · `/security/risk` | viewer | Audit log, risk scan |
+| GET | `/security/audit` | viewer | Audit log |
+| GET | `/security/posture[?refresh=1]` | viewer | Fleet posture: aggregates + one row per item |
+| GET | `/security/item?id=[&refresh=1]` | viewer | Full report for one item: score breakdown, findings, threats, frameworks, files, review |
+| GET | `/security/report?id=&format=md\|json` | viewer | Download the report |
+| POST | `/security/review` | operator | `{ id, status: accepted\|mitigated\|needs-action\|unreviewed, note }` |
 | GET | `/trash` | viewer | Trash contents |
 | POST | `/trash/restore` / `/trash/purge` | operator / admin | Restore / purge |
 
@@ -421,7 +454,9 @@ server/
   lib/chats.js        Claude Code transcripts: list / search / read / rename / delete
   lib/claudeai.js     claude.ai export import + folder auto-sync
   lib/workspaces.js   workspaces: list / create / edit / trust / remove
-  lib/security.js     risk scanner
+  lib/security.js     scanner: inventory → context → rules → score → STRIDE threat model
+  lib/frameworks.js   MITRE ATLAS / ATT&CK, OWASP, NIST, CWE catalogues and links
+  lib/secops.js       fleet posture, per-item reports, reviews
   lib/jobs.js         background CLI jobs
   lib/audit.js        audit log
   lib/fsutil.js       atomic writes, backups, trash, path safety, frontmatter

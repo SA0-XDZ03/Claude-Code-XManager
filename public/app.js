@@ -73,7 +73,7 @@ const ago = d => {
 };
 const bytes = n => !n ? '0 B' : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
 const base = p => (p || '').split('/').filter(Boolean).pop() || p;
-const riskBadge = lvl => h('span', { class: `badge ${lvl === 'high' ? 'bad' : lvl === 'medium' ? 'warn' : 'ok'}` }, `${lvl} risk`);
+const riskBadge = lvl => h('span', { class: `badge ${lvl === 'critical' || lvl === 'high' ? 'bad' : lvl === 'medium' ? 'warn' : 'ok'}${lvl === 'critical' ? ' crit' : ''}` }, `${lvl} risk`);
 const scopeBadge = (scope, projectPath) => h('span', { class: `badge ${scope === 'user' ? 'info' : scope === 'plugin' ? '' : 'accent'}`, title: projectPath || '' }, scope + (projectPath ? ` · ${base(projectPath)}` : ''));
 
 /* ============ state & roles ============ */
@@ -94,10 +94,10 @@ function closeOverlays(which = 'all') {
   if (which === 'modal') root.querySelectorAll('.modal, .backdrop.top').forEach(e => e.remove());
   else fill(root);
 }
-function drawer({ title, sub, body, foot }) {
+function drawer({ title, sub, body, foot, wide }) {
   closeOverlays();
   const bd = h('div', { class: 'backdrop', onclick: () => closeOverlays() });
-  const d = h('aside', { class: 'drawer', role: 'dialog', 'aria-label': title },
+  const d = h('aside', { class: `drawer${wide ? ' wide' : ''}`, role: 'dialog', 'aria-label': title },
     h('div', { class: 'drawer-head' }, h('div', { class: 'grow' }, h('h2', {}, title), sub ? h('div', { class: 'sub' }, sub) : null), h('button', { class: 'btn ghost', onclick: () => closeOverlays(), 'aria-label': 'Close' }, '✕')),
     h('div', { class: 'drawer-body' }, body),
     foot ? h('div', { class: 'drawer-foot' }, foot) : null);
@@ -302,14 +302,6 @@ async function openPlugin(p, refresh) {
     btn('Validate', async () => { try { trackJob(await post('/api/plugins/validate', { installPath: p.installPath })); } catch (e) { fail(e); } }, { role: 'operator' }),
     h('span', { class: 'grow' }),
     btn('Uninstall', () => pluginAction('uninstall', p, refresh), { role: 'admin', cls: 'danger', ic: 'trash' })));
-}
-
-function riskSection(r) {
-  if (!r) return null;
-  return [h('div', { class: 'section-title' }, 'Security scan'),
-    h('div', { class: 'row' }, riskBadge(r.level), h('span', { class: 'small muted' }, `score ${r.score} · ${r.files} files · ${r.scripts} scripts${r.hooks ? ' · registers hooks' : ''}${r.mcpServers.length ? ` · ${r.mcpServers.length} MCP server(s)` : ''}${r.bashTool ? ' · Bash tool' : ''}`)),
-    r.findings.length ? h('div', { class: 'list' }, h('div', {}, r.findings.map(f => h('div', { class: 'finding' }, h('b', {}, f.msg), f.file ? h('code', {}, `${f.file}${f.line ? `:${f.line}` : ''}${f.excerpt ? ` — ${f.excerpt}` : ''}`) : null)))) : h('p', { class: 'small muted' }, 'No risky patterns found.'),
-    h('p', { class: 'small faint' }, 'Heuristic scan: it flags things worth reading, it cannot prove a package is safe.')];
 }
 
 async function browsePlugins(body, presetMarketplace = '') {
@@ -727,10 +719,297 @@ function newWorkspaceDialog(refresh) {
     } }, 'Create')] });
 }
 
+/* ============ Security operations UI ============ */
+const LEVEL_CLS = { critical: 'bad', high: 'bad', medium: 'warn', low: 'ok', info: '' };
+const SEV_CLS = { critical: 'bad', high: 'bad', medium: 'warn', low: 'info', info: '' };
+const FW_CLS = { atlas: 'fw-atlas', attack: 'fw-attack', owaspLlm: 'fw-owasp', owasp: 'fw-owasp', nist: 'fw-nist', csf: 'fw-nist', ai600: 'fw-nist', cwe: 'fw-cwe', stride: 'fw-stride' };
+const FW_SHORT = { atlas: 'ATLAS', attack: 'ATT&CK', owaspLlm: 'OWASP LLM', owasp: 'OWASP', nist: 'NIST 800-53', csf: 'NIST CSF', ai600: 'NIST AI 600-1', cwe: 'CWE', stride: 'STRIDE' };
+const STRIDE_NAMES = { S: 'Spoofing', T: 'Tampering', R: 'Repudiation', I: 'Information disclosure', D: 'Denial of service', E: 'Elevation of privilege' };
+const REVIEW_LABEL = { unreviewed: 'Unreviewed', accepted: 'Risk accepted', mitigated: 'Mitigated', 'needs-action': 'Needs action', changed: 'Changed since review' };
+const REVIEW_CLS = { unreviewed: '', accepted: 'info', mitigated: 'ok', 'needs-action': 'bad', changed: 'warn' };
+
+function fwTag(t) {
+  const label = t.fw === 'cwe' ? `CWE-${t.id}` : t.fw === 'stride' ? `${t.id} · ${STRIDE_NAMES[t.id]}` : t.id;
+  const title = `${FW_SHORT[t.fw]}: ${t.fw === 'ai600' ? t.id : `${t.id}${t.name ? ` — ${t.name}` : ''}`}`;
+  return t.url ? h('a', { class: `tag ${FW_CLS[t.fw] || ''}`, href: t.url, target: '_blank', rel: 'noopener noreferrer', title }, label) : h('span', { class: `tag ${FW_CLS[t.fw] || ''}`, title }, label);
+}
+function fwTags(tags, only) { return h('div', { class: 'tags' }, tags.filter(t => !only || only.includes(t.fw)).map(fwTag)); }
+function reviewBadge(rv) { const st = rv?.status || 'unreviewed'; return h('span', { class: `badge ${REVIEW_CLS[st]}`, title: rv?.note || '' }, REVIEW_LABEL[st]); }
+
+function gauge(score, level) {
+  const max = 120, pct = v => `${Math.min(100, (v / max) * 100)}%`;
+  const marker = h('div', { class: 'gauge-marker' }); marker.style.left = pct(score);
+  const segs = [['low', 0, 20], ['medium', 20, 50], ['high', 50, 80], ['critical', 80, max]].map(([l, a, b]) => { const s = h('div', { class: `gauge-seg ${l}`, title: `${l}: ${a}${b === max ? '+' : `–${b - 1}`}` }); s.style.width = pct(b - a); return s; });
+  return h('div', { class: 'gauge' },
+    h('div', { class: 'gauge-head' }, h('div', { class: `gauge-score ${level}` }, String(score)), h('div', {}, h('div', { class: `badge ${LEVEL_CLS[level]} lg` }, `${level} risk`), h('div', { class: 'small muted' }, 'Score out of an open scale · thresholds 20 / 50 / 80'))),
+    h('div', { class: 'gauge-track' }, segs, marker),
+    h('div', { class: 'gauge-scale small faint' }, h('span', {}, '0'), h('span', {}, 'medium 20'), h('span', {}, 'high 50'), h('span', {}, 'critical 80'), h('span', {}, '120+')));
+}
+
+/** Compact block used inside plugin/skill drawers. */
+function riskSection(r) {
+  if (!r) return null;
+  return [h('div', { class: 'section-title' }, 'Security scan'),
+    h('div', { class: 'row' }, riskBadge(r.level), h('b', {}, `score ${r.score}`), h('span', { class: 'small muted' }, `${r.files} files · ${r.scripts} scripts${r.hookList?.length ? ` · ${r.hookList.length} hooks` : ''}${r.mcpServers.length ? ` · ${r.mcpServers.length} MCP` : ''}`)),
+    h('ul', { class: 'explain small' }, (r.explanation || []).slice(1, 4).map(x => h('li', {}, x))),
+    r.id ? btn('Open full security report', () => openRiskItem(r.id), { cls: 'sm primary', ic: 'shield' }) : null];
+}
+
+/* ---------- Posture ---------- */
+async function securityPosture(body) {
+  fill(body, h('div', { class: 'card' }, h('div', { class: 'loading' }, h('span', { class: 'spinner' }), ' Scanning every skill and installed plugin… (first run can take a few seconds)')));
+  const p = await api('/api/security/posture');
+  const a = p.aggregate;
+  const kpi = (k, v, s, cls = '') => h('div', { class: `card stat ${cls}` }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v), h('div', { class: 's' }, s));
+  const bar = (n, max, cls) => { const b = h('div', { class: `minibar-fill ${cls || ''}` }); b.style.width = `${max ? Math.max(3, (n / max) * 100) : 0}%`; return h('div', { class: 'minibar' }, b); };
+  const maxL = Math.max(...Object.values(a.levels), 1);
+  const maxLlm = Math.max(...a.allOwaspLlm.map(x => x.items), 1);
+  const maxAtlas = Math.max(...a.atlas.map(x => x.items), 1);
+  const goFindings = q => { state.findingsFilter = q; navigate('security', 'findings'); };
+  fill(body,
+    h('div', { class: 'toolbar' }, h('span', { class: 'small muted' }, `${p.total} items · ${a.files.toLocaleString()} files scanned · ${ago(p.scannedAt)}`), h('span', { class: 'grow' }),
+      btn('Rescan everything', async () => { fill(body, loading()); await api('/api/security/posture?refresh=1').catch(fail); securityPosture(body); }, { ic: 'refresh', cls: 'sm' })),
+    h('div', { class: 'stats' },
+      kpi('Critical', a.levels.critical, 'score ≥ 80', 'lvl-critical'), kpi('High', a.levels.high, 'score 50–79', 'lvl-high'),
+      kpi('Medium', a.levels.medium, 'score 20–49', 'lvl-medium'), kpi('Low', a.levels.low, 'score < 20', 'lvl-low'),
+      kpi('Reviewed', `${a.reviewed}/${p.total}`, `${a.needsAction} need action · ${a.changed} changed since review`)),
+    h('div', { class: 'grid-2' },
+      h('div', { class: 'card card-pad' }, h('h3', {}, 'Risk distribution'),
+        h('div', { class: 'bars' }, ['critical', 'high', 'medium', 'low'].map(l => h('button', { class: 'bar-row', type: 'button', onclick: () => goFindings({ level: l }) }, h('span', { class: 'bar-label' }, l), bar(a.levels[l], maxL, l), h('span', { class: 'bar-n' }, a.levels[l]))))),
+      h('div', { class: 'card card-pad' }, h('h3', {}, 'Threat model across all items (STRIDE)'),
+        h('div', { class: 'stride-grid' }, Object.entries(STRIDE_NAMES).map(([k, n]) => h('div', { class: 'stride-cell' }, h('div', { class: 'stride-k' }, k), h('div', { class: 'small' }, n), h('div', { class: 'stride-n' }, a.stride[k] || 0)))),
+        h('div', { class: 'list small' }, a.threats.slice(0, 6).map(t => h('div', { class: 'list-item' }, h('span', { class: 'tag fw-stride' }, t.stride), h('span', { class: 'grow' }, t.title), h('span', { class: 'muted' }, `${t.items} items`), t.high ? h('span', { class: 'badge bad' }, `${t.high} high`) : null))))),
+    h('div', { class: 'grid-2' },
+      h('div', { class: 'card card-pad' }, h('h3', {}, 'OWASP Top 10 for LLM Applications (2025)'),
+        h('div', { class: 'bars' }, a.allOwaspLlm.map(x => h('button', { class: 'bar-row', type: 'button', onclick: () => goFindings({ owaspLlm: x.id }), title: `${x.id} ${x.name}` }, h('span', { class: 'bar-label' }, h('b', {}, x.id), ` ${x.name}`), bar(x.items, maxLlm), h('span', { class: 'bar-n' }, x.items))))),
+      h('div', { class: 'card card-pad' }, h('h3', {}, 'MITRE ATLAS techniques observed'),
+        a.atlas.length ? h('div', { class: 'bars' }, a.atlas.slice(0, 10).map(x => h('button', { class: 'bar-row', type: 'button', onclick: () => goFindings({ atlas: x.id }), title: x.name }, h('span', { class: 'bar-label' }, h('b', {}, x.id), ` ${x.name}`), bar(x.items, maxAtlas), h('span', { class: 'bar-n' }, x.items)))) : h('div', { class: 'empty' }, 'None observed.'))),
+    h('div', { class: 'card card-pad' }, h('h3', {}, 'Most common findings'), h('div', { class: 'small muted' }, '“In executable code” counts items where the strongest match is in hooks, scripts or config, not docs, tests or quoted text.'),
+      table([
+        { label: 'Finding', render: r => h('b', {}, r.title) },
+        { label: 'Severity', render: r => h('span', { class: `badge ${SEV_CLS[r.severity]}` }, r.severity) },
+        { label: 'Items', num: true, render: r => r.items },
+        { label: 'In executable code', num: true, render: r => r.executable },
+      ], a.rules.slice(0, 12), { onRow: r => goFindings({ rule: r.id }) })),
+    h('div', { class: 'grid-2' },
+      h('div', { class: 'card card-pad' }, h('h3', {}, `Automatic execution: ${a.hooks.length} item(s) register hooks`),
+        a.hooks.length ? h('div', { class: 'list small' }, a.hooks.slice(0, 12).map(x => h('div', { class: 'list-item clickable', onclick: () => openRiskItem(x.id) }, h('b', {}, x.name), h('span', { class: 'muted grow' }, x.events.join(', ')), h('span', { class: 'badge' }, `${x.count}`)))) : h('div', { class: 'empty' }, 'No hooks.')),
+      h('div', { class: 'card card-pad' }, h('h3', {}, `Data leaves the machine: ${a.remoteMcp.length} remote MCP endpoint(s)`),
+        a.remoteMcp.length ? h('div', { class: 'list small' }, a.remoteMcp.slice(0, 14).map(x => h('div', { class: 'list-item clickable', onclick: () => openRiskItem(x.id) }, h('span', { class: `dot ${x.tls ? 'ok' : 'bad'}`, title: x.tls ? 'TLS' : 'no TLS' }), h('b', {}, x.server), h('span', { class: 'mono muted grow ellipsis' }, x.url), h('span', { class: 'faint' }, x.plugin.split('@')[0])))) : h('div', { class: 'empty' }, 'No remote MCP servers.'))));
+}
+
+/* ---------- Findings table ---------- */
+async function securityFindings(body) {
+  fill(body, h('div', { class: 'card' }, h('div', { class: 'loading' }, h('span', { class: 'spinner' }), ' Scanning…')));
+  const p = await api('/api/security/posture');
+  const f = { q: '', level: '', kind: '', review: '', rule: '', owaspLlm: '', atlas: '', ...(state.findingsFilter || {}) };
+  state.findingsFilter = null;
+  const holder = h('div', { class: 'card' });
+  const count = h('span', { class: 'small muted right' });
+  const sel = (key, label, opts) => h('select', { class: 'input', 'aria-label': label, onchange: e => { f[key] = e.target.value; draw(); } }, h('option', { value: '' }, label), opts.map(([v, l]) => h('option', { value: v, selected: f[key] === v }, l)));
+  const ruleOpts = p.aggregate.rules.map(r => [r.id, r.title]);
+  fill(body, h('div', { class: 'toolbar' },
+    h('input', { class: 'input', placeholder: 'Search items…', value: f.q, oninput: e => { f.q = e.target.value.toLowerCase(); draw(); } }),
+    sel('level', 'Any risk', ['critical', 'high', 'medium', 'low'].map(l => [l, `${l} (${p.aggregate.levels[l]})`])),
+    sel('kind', 'Plugins & skills', [['plugin', 'Plugins'], ['skill', 'Skills']]),
+    sel('review', 'Any review status', Object.entries(REVIEW_LABEL)),
+    sel('rule', 'Any finding', ruleOpts),
+    sel('owaspLlm', 'Any OWASP LLM', p.aggregate.allOwaspLlm.map(x => [x.id, `${x.id} ${x.name}`])),
+    count), holder);
+  function draw() {
+    const rows = p.items.filter(r => (!f.q || r.name.toLowerCase().includes(f.q)) && (!f.level || r.level === f.level) && (!f.kind || r.kind === f.kind) &&
+      (!f.review || r.review.status === f.review) && (!f.rule || r.top.includes(ruleOpts.find(([id]) => id === f.rule)?.[1]) || false) &&
+      (!f.owaspLlm || r.owaspLlm.includes(f.owaspLlm)) && (!f.atlas || r.atlas.includes(f.atlas)));
+    count.textContent = `${rows.length} of ${p.total}`;
+    fill(holder, table([
+      { label: 'Item', cls: 'item-cell', render: r => titled(r.name, r.top.join(' · ') || 'No notable findings') },
+      { label: 'Kind', render: r => [h('span', { class: 'badge' }, r.kind), ' ', scopeBadge(r.scope, r.projectPath)] },
+      { label: 'Score', num: true, render: r => h('b', {}, r.score) },
+      { label: 'Risk', render: r => riskBadge(r.level) },
+      { label: 'Threats', render: r => r.threatsHigh ? h('span', { class: 'badge bad' }, `${r.threatsHigh} high`) : h('span', { class: 'faint' }, '—') },
+      { label: 'Surface', render: r => h('span', { class: 'small muted nowrap' }, [`${r.files} files`, r.hooks && `${r.hooks} hook${r.hooks === 1 ? '' : 's'}`, r.remoteMcp && `${r.remoteMcp} remote MCP`].filter(Boolean).join(' · ')) },
+      { label: 'Review', render: r => reviewBadge(r.review) },
+    ], rows, { onRow: r => openRiskItem(r.id, () => navigate('security', 'findings', true)), empty: 'No items match these filters.' }));
+  }
+  draw();
+}
+
+/* ---------- Item report drawer ---------- */
+async function openRiskItem(id, onChange) {
+  const d = drawer({ title: 'Security report', sub: 'Scanning…', body: loading(), wide: true });
+  let data;
+  try { data = await api(`/api/security/item?id=${id}`); } catch (e) { fill(d.querySelector('.drawer-body'), h('div', { class: 'callout bad' }, e.message)); return; }
+  const { item, report: r } = data;
+  let review = data.review;
+  d.querySelector('.drawer-head h2').textContent = item.name;
+  d.querySelector('.drawer-head .sub').textContent = `${item.kind} · ${item.scope}${item.marketplace ? ` · ${item.marketplace}` : ''} · ${r.path}`;
+  const body = d.querySelector('.drawer-body');
+  let tab = 'summary';
+  const T = [['summary', 'Summary'], ['score', 'How the score works'], ['findings', `Findings (${r.rules.length})`], ['threats', `Threat model (${r.threats.filter(t => t.applicable).length})`], ['frameworks', 'Frameworks'], ['files', `Files (${r.files})`], ['review', 'Review']];
+  const tabBar = h('div');
+  const pane = h('div');
+  const show = k => { tab = k; fill(tabBar, tabs(T, tab, show)); fill(pane, VIEWS[k]()); body.scrollTop = 0; };
+
+  const ctxBadge = c => h('span', { class: `badge ctx-${c}`, title: r.contexts[c]?.desc }, r.contexts[c]?.label || c);
+  const VIEWS = {
+    summary: () => [
+      gauge(r.score, r.level),
+      h('div', { class: 'section-title' }, 'Why this rating'),
+      h('ul', { class: 'explain' }, r.explanation.map(x => h('li', {}, x))),
+      h('div', { class: 'section-title' }, 'What this can do'),
+      h('div', { class: 'cap-grid' },
+        h('div', { class: 'cap' }, h('div', { class: 'cap-n' }, r.files), h('div', { class: 'small muted' }, 'files inspected')),
+        h('div', { class: 'cap' }, h('div', { class: 'cap-n' }, r.scripts), h('div', { class: 'small muted' }, 'executable scripts')),
+        h('div', { class: 'cap' }, h('div', { class: 'cap-n' }, r.hookList.length), h('div', { class: 'small muted' }, 'hooks (auto-run)')),
+        h('div', { class: 'cap' }, h('div', { class: 'cap-n' }, r.mcpServers.length), h('div', { class: 'small muted' }, 'MCP servers')),
+        h('div', { class: 'cap' }, h('div', { class: 'cap-n' }, r.network ? 'yes' : 'no'), h('div', { class: 'small muted' }, 'network in code')),
+        h('div', { class: 'cap' }, h('div', { class: 'cap-n' }, r.bashTool ? 'yes' : 'no'), h('div', { class: 'small muted' }, 'Bash pre-approved'))),
+      r.hookList.length ? [h('div', { class: 'section-title' }, 'Hooks: run automatically on these events'), table([
+        { label: 'Event', render: x => h('b', {}, x.event) }, { label: 'Matcher', render: x => h('span', { class: 'mono small' }, x.matcher) },
+        { label: 'Runs', render: x => h('code', { class: 'small wrap' }, x.command) }], r.hookList)] : null,
+      r.mcpServers.length ? [h('div', { class: 'section-title' }, 'MCP servers'), table([
+        { label: 'Server', render: x => h('b', {}, x.name) }, { label: 'Transport', render: x => h('span', { class: `badge ${x.remote ? 'warn' : ''}` }, x.remote ? 'remote' : 'local process') },
+        { label: 'Target', render: x => h('code', { class: 'small wrap' }, x.target) }, { label: 'TLS', render: x => x.tls == null ? '—' : h('span', { class: `badge ${x.tls ? 'ok' : 'bad'}` }, x.tls ? 'https' : 'plain http') }], r.mcpServers)] : null,
+      h('div', { class: 'section-title' }, 'Provenance'),
+      h('dl', { class: 'kv' },
+        h('dt', {}, 'Source'), h('dd', {}, item.marketplace || item.source || 'Local / unknown'),
+        item.version ? [h('dt', {}, 'Version'), h('dd', { class: 'mono' }, item.version)] : null,
+        item.commit ? [h('dt', {}, 'Commit'), h('dd', { class: 'mono' }, item.commit)] : null,
+        h('dt', {}, 'Scanned'), h('dd', {}, `${new Date(r.scannedAt).toLocaleString()} · method v${r.methodVersion}`),
+        h('dt', {}, 'Review'), h('dd', {}, reviewBadge(review), review.by ? h('span', { class: 'small muted' }, ` by ${review.by} ${ago(review.at)}`) : null)),
+    ],
+
+    score: () => [
+      h('div', { class: 'callout' }, h('b', {}, 'Method. '), 'Score = capability points (what the package can do) + finding points. Each finding type counts once, by its strongest occurrence: rule weight × context multiplier. A pattern quoted inside a string or comment in code is multiplied by ', h('b', {}, r.mentionMultiplier), ' because security tools often quote the patterns they detect. The same discount applies to Markdown lines that describe attacks (detection lists, examples introduced by “e.g.”, “flag”, “malicious”…). Any critical behaviour in executable code sets a floor of “high”.'),
+      table([
+        { label: 'Factor', render: b => [h('div', { class: 'cell-title' }, b.factor), h('div', { class: 'cell-sub' }, b.why)] },
+        { label: 'Evidence', render: b => [h('code', { class: 'small wrap' }, b.evidence), b.context ? h('div', { class: 'row small' }, ctxBadge(b.context), b.mention ? h('span', { class: 'badge', title: b.described ? 'In Markdown that describes or lists attacks (detection docs, labelled examples)' : 'Inside a string or comment' }, b.described ? 'described' : 'quoted') : null, b.others ? h('span', { class: 'faint' }, `+${b.others} more, not counted`) : null) : h('div', { class: 'small faint' }, 'capability')] },
+        { label: 'Base', num: true, render: b => b.base },
+        { label: '× Context', num: true, render: b => b.mult },
+        { label: 'Points', num: true, render: b => h('b', {}, b.points) },
+      ], r.breakdown),
+      h('div', { class: 'score-total' }, h('span', {}, 'Total'), h('b', {}, r.score), riskBadge(r.level), r.floorApplied ? h('span', { class: 'badge warn' }, 'severity floor applied') : null),
+      h('div', { class: 'section-title' }, 'Context multipliers'),
+      table([
+        { label: 'Context', render: c => ctxBadge(c[0]) }, { label: 'Meaning', render: c => h('span', { class: 'small' }, c[1].desc) },
+        { label: 'Multiplier', num: true, render: c => c[1].mult }, { label: 'Files here', num: true, render: c => r.contextSummary[c[0]] || 0 }], Object.entries(r.contexts)),
+      h('div', { class: 'section-title' }, 'Rating thresholds'),
+      h('p', { class: 'small muted' }, 'low < 20 · medium 20–49 · high 50–79 · critical ≥ 80'),
+    ],
+
+    findings: () => r.rules.length ? r.rules.map(f => h('div', { class: `card finding-card sev-${f.severity}` },
+      h('div', { class: 'row' }, h('span', { class: `badge ${SEV_CLS[f.severity]}` }, f.severity), h('h3', { class: 'grow finding-title' }, f.title), h('span', { class: 'small muted' }, `${f.total} match${f.total === 1 ? '' : 'es'}`), h('b', {}, `${f.points} pts`)),
+      f.mentionsOnly && f.severity !== 'info' ? h('div', { class: 'callout warn small' }, 'Only seen in docs, tests or quoted text: likely a false positive. Verify before acting.') : null,
+      h('p', { class: 'small' }, h('b', {}, 'Why it matters: '), f.why),
+      h('p', { class: 'small' }, h('b', {}, 'Fix: '), f.fix),
+      fwTags(f.tags),
+      h('details', { open: f.total <= 3 },
+        h('summary', { class: 'small' }, `Occurrences (${f.total}) · by context: ${Object.entries(f.byContext).map(([c, n]) => `${n} ${r.contexts[c].label.toLowerCase()}`).join(', ')}`),
+        table([
+          { label: 'Location', render: o => h('code', { class: 'small' }, `${o.file}${o.line ? `:${o.line}` : ''}`) },
+          { label: 'Context', render: o => [ctxBadge(o.context), o.mention ? [' ', h('span', { class: 'badge', title: o.described ? 'In Markdown that describes or lists attacks' : 'Inside a string or comment' }, o.described ? 'described' : 'quoted')] : null] },
+          { label: 'Line', render: o => h('code', { class: 'small wrap excerpt' }, o.excerpt) },
+          { label: 'Pts', num: true, render: o => o === f.counted || (o.file === f.counted.file && o.line === f.counted.line) ? h('b', { title: 'Counted' }, o.points) : h('span', { class: 'faint', title: 'Evidence only, not counted' }, o.points) },
+        ], f.occurrences)),
+    )) : h('div', { class: 'empty' }, h('strong', {}, 'No risky patterns found.'), 'Capabilities may still contribute to the score.'),
+
+    threats: () => {
+      const ap = r.threats.filter(t => t.applicable);
+      const cell = (l, i) => { const c = ap.filter(t => t.likelihood === l && t.impact === i); return h('div', { class: `hm-cell hm-${({ LL: 1, LM: 2, ML: 2, LH: 3, HL: 3, MM: 4, MH: 6, HM: 6, HH: 9 })[l + i]}` }, c.map(t => h('span', { class: 'hm-id', title: t.title }, t.id))); };
+      return [
+        h('p', { class: 'small muted' }, 'STRIDE threats derived from what this package contains and can reach. Risk = likelihood × impact. Trust boundaries: Claude Code ↔ package code (runs as you) · package ↔ your files & secrets · package ↔ the internet / MCP endpoints.'),
+        h('div', { class: 'tm-top' },
+          h('div', { class: 'heatmap' },
+            h('div', { class: 'hm-ylab small muted' }, 'Impact ↑'),
+            h('div', { class: 'hm-grid' }, ['H', 'M', 'L'].map(i => ['L', 'M', 'H'].map(l => cell(l, i)))),
+            h('div', { class: 'hm-xlab small muted' }, 'Likelihood →')),
+          h('div', { class: 'boundary' },
+            h('div', { class: 'bnd-box' }, h('b', {}, 'Claude Code'), h('div', { class: 'small muted' }, 'model + permission prompts')),
+            h('div', { class: 'bnd-arrow' }, '↓ loads'),
+            h('div', { class: 'bnd-box zone' }, h('b', {}, item.name.split('@')[0]), h('div', { class: 'small muted' }, [`${r.contextSummary.instruction || 0} instruction`, `${r.hookList.length} hooks`, `${r.scripts} scripts`].join(' · '))),
+            h('div', { class: 'bnd-split' },
+              h('div', { class: 'bnd-box' }, h('b', {}, 'Your files & secrets'), h('div', { class: 'small muted' }, r.rules.some(x => ['cred-files', 'ssh-keys', 'hardcoded-secret'].includes(x.id)) ? 'credential access found' : 'no credential access found')),
+              h('div', { class: 'bnd-box' }, h('b', {}, 'Internet / MCP'), h('div', { class: 'small muted' }, `${r.mcpServers.filter(m => m.remote).length} remote endpoint(s)${r.network ? ' · network calls' : ''}`))))),
+        table([
+          { label: 'ID', render: t => h('b', { class: 'nowrap' }, t.id) },
+          { label: 'STRIDE', render: t => h('span', { class: 'tag fw-stride', title: STRIDE_NAMES[t.stride] }, t.stride) },
+          { label: 'Threat', render: t => [h('div', { class: 'cell-title' }, t.title), h('div', { class: 'small muted' }, t.applicable ? t.scenario : 'Not applicable: no supporting capability or evidence found.')] },
+          { label: 'L × I', render: t => t.applicable ? h('span', { class: 'mono nowrap' }, `${t.likelihood} × ${t.impact}`) : '—' },
+          { label: 'Risk', render: t => t.applicable ? h('span', { class: `badge ${LEVEL_CLS[t.risk]}` }, t.risk) : h('span', { class: 'faint' }, 'n/a') },
+        ], r.threats, { onRow: t => t.applicable && modal({ title: `${t.id} · ${t.title}`, wide: true, body: [
+          h('p', {}, t.scenario),
+          h('div', { class: 'row' }, h('span', { class: 'tag fw-stride' }, `${t.stride} · ${STRIDE_NAMES[t.stride]}`), h('span', { class: 'badge' }, `Likelihood ${t.likelihood}`), h('span', { class: 'badge' }, `Impact ${t.impact}`), h('span', { class: `badge ${LEVEL_CLS[t.risk]}` }, `${t.risk} risk`)),
+          h('div', { class: 'section-title' }, 'Evidence'), h('ul', { class: 'small' }, t.evidence.map(e => h('li', {}, h('code', { class: 'wrap' }, e)))),
+          h('div', { class: 'section-title' }, 'Mitigations'), h('ul', { class: 'small' }, t.mitigations.map(m => h('li', {}, m))),
+          h('div', { class: 'section-title' }, 'Mapped to'), fwTags(t.tags)],
+          actions: h('button', { class: 'btn', onclick: () => closeOverlays('modal') }, 'Close') }) }),
+      ];
+    },
+
+    frameworks: () => [
+      h('p', { class: 'small muted' }, 'Every framework item linked to this package, and the findings or threats that triggered it. Click a tag to open the official reference.'),
+      Object.entries(r.frameworks.grouped).map(([fw, list]) => h('div', { class: 'fw-block' },
+        h('div', { class: 'section-title' }, r.frameworks.labels[fw]),
+        table([
+          { label: 'ID', render: t => fwTag(t) },
+          { label: 'Name', render: t => h('span', { class: 'small' }, t.fw === 'ai600' ? t.id : t.name) },
+          { label: 'Triggered by', render: t => h('span', { class: 'small muted' }, t.sources.join(' · ')) },
+        ], list))),
+    ],
+
+    files: () => {
+      let q = '', ctx = '';
+      const holder = h('div');
+      const draw = () => fill(holder, table([
+        { label: 'File', render: x => h('code', { class: 'small wrap' }, x.path) },
+        { label: 'Context', render: x => ctxBadge(x.context) },
+        { label: 'Type', render: x => h('span', { class: 'small muted' }, x.ext) },
+        { label: 'Size', num: true, render: x => bytes(x.size) },
+        { label: 'Flags', render: x => [x.executable ? h('span', { class: 'badge' }, 'exec') : null, x.worldWritable ? h('span', { class: 'badge bad' }, 'o+w') : null] },
+        { label: 'Matches', num: true, render: x => x.findings || h('span', { class: 'faint' }, '0') },
+        { label: 'Pts', num: true, render: x => x.points ? h('b', {}, x.points) : h('span', { class: 'faint' }, '0') },
+      ], r.inventory.filter(x => (!q || x.path.toLowerCase().includes(q)) && (!ctx || x.context === ctx)), { empty: 'No files match.' }));
+      draw();
+      return [
+        h('div', { class: 'cap-grid' }, Object.entries(r.contextSummary).filter(([, n]) => n).map(([c, n]) => h('button', { class: 'cap clickable', type: 'button', onclick: () => { ctx = ctx === c ? '' : c; draw(); }, title: r.contexts[c].desc }, h('div', { class: 'cap-n' }, n), ctxBadge(c)))),
+        h('p', { class: 'small muted' }, `By type: ${Object.entries(r.extSummary).sort((a, b) => b[1] - a[1]).map(([e, n]) => `${e} ${n}`).join(' · ')}. Click a context to filter. “Pts” is the sum of all matches in the file (evidence); the score counts each finding type once.`),
+        h('div', { class: 'toolbar' }, h('input', { class: 'input', placeholder: 'Filter files…', oninput: e => { q = e.target.value.toLowerCase(); draw(); } })),
+        holder];
+    },
+
+    review: () => {
+      const status = h('select', { class: 'input' }, ['unreviewed', 'accepted', 'mitigated', 'needs-action'].map(s => h('option', { value: s, selected: (review.stale ? 'unreviewed' : review.status) === s }, REVIEW_LABEL[s])));
+      const note = h('textarea', { class: 'input note', placeholder: 'Rationale, compensating controls, ticket link…' }, review.note || '');
+      return [
+        review.stale ? h('div', { class: 'callout warn' }, `The score changed since this was reviewed (${review.score} → ${r.score}). Please review again.`) : null,
+        h('p', { class: 'small muted' }, 'Record a decision for this package. A review is automatically flagged “changed” when the score or scan method changes.'),
+        field('Decision', status, 'Accepted: risk understood and tolerated · Mitigated: compensating controls in place · Needs action: must be fixed, disabled or removed'),
+        field('Notes', note),
+        h('div', { class: 'row' },
+          btn('Save review', async () => { try { review = await post('/api/security/review', { id, status: status.value, note: note.value }); toast('Review saved'); onChange?.(); show('review'); } catch (e) { fail(e); } }, { role: 'operator', cls: 'primary' }),
+          review.by ? h('span', { class: 'small muted' }, `Last: ${REVIEW_LABEL[review.status]} by ${review.by} ${ago(review.at)} at score ${review.score}`) : null),
+        h('div', { class: 'section-title' }, 'Respond'),
+        h('div', { class: 'row' },
+          item.kind === 'plugin' && item.enabled ? btn('Disable this plugin', async () => { try { trackJob(await post('/api/plugins/disable', { id: item.name, scope: item.scope, projectPath: item.projectPath })); } catch (e) { fail(e); } }, { role: 'operator', cls: 'danger' }) : null,
+          item.kind === 'skill' ? btn(item.enabled === false ? 'Enable this skill' : 'Disable this skill', async () => { try { await post('/api/skills/toggle', { key: item.key, enabled: item.enabled === false }); item.enabled = item.enabled === false; toast('Saved: applies to new sessions'); show('review'); } catch (e) { fail(e); } }, { role: 'operator', cls: item.enabled === false ? '' : 'danger' }) : null,
+          btn('Download report (Markdown)', () => download(`/api/security/report?id=${id}`), { ic: 'download' }),
+          btn('JSON', () => download(`/api/security/report?id=${id}&format=json`))),
+      ];
+    },
+  };
+  fill(body, tabBar, pane);
+  show('summary');
+  d.append(h('div', { class: 'drawer-foot' },
+    btn('Rescan', async () => { closeOverlays(); await api(`/api/security/item?id=${id}&refresh=1`).catch(fail); openRiskItem(id, onChange); }, { ic: 'refresh' }),
+    btn('Download report', () => download(`/api/security/report?id=${id}`), { ic: 'download' }),
+    h('span', { class: 'grow' }), reviewBadge(review)));
+}
+
 /* ---------- Security ---------- */
-PAGES.security = async (root, sub = can('admin') ? 'users' : 'risk') => {
-  const items = [['risk', 'Risk scan'], ['audit', 'Audit log'], ['trash', 'Trash'], ['policy', 'Policy']];
-  if (can('admin')) items.unshift(['users', 'Accounts & roles']);
+PAGES.security = async (root, sub = 'posture') => {
+  if (sub === 'risk') sub = 'findings';
+  const items = [['posture', 'Posture'], ['findings', 'Findings'], ['audit', 'Audit log'], ['trash', 'Trash'], ['policy', 'Policy']];
+  if (can('admin')) items.splice(2, 0, ['users', 'Accounts & roles']);
   root.append(pageHead('Security', 'Who can do what, what’s risky, what happened, and what can be restored.'), tabs(items, sub, k => navigate('security', k)));
   const body = h('div', {}, loading()); root.append(body);
   const again = () => navigate('security', sub, true);
@@ -764,31 +1043,14 @@ PAGES.security = async (root, sub = can('admin') ? 'users' : 'risk') => {
       gated('admin', h('input', { type: 'checkbox', class: 'switch', checked: !!pol[k], 'aria-label': label, onchange: async e => { try { state.me.policy = await post('/api/security/policy', { [k]: e.target.checked }); toast('Policy saved'); } catch (err) { fail(err); e.target.checked = !e.target.checked; } } })));
     fill(body, h('div', { class: 'card card-pad' }, h('div', { class: 'list' },
       row('requireConfirmForDestructive', 'Typed confirmation for destructive actions', 'Uninstall, delete and remove ask you to type the item’s name.'),
-      row('blockHighRiskInstalls', 'Block high-risk skill installs', 'Skills whose scan scores “high” are refused unless an admin overrides.'),
+      row('blockHighRiskInstalls', 'Block high-risk skill installs', 'Skills whose scan rates “high” or “critical” are refused unless an admin overrides.'),
       row('allowProjectFolderCreate', 'Allow creating workspace folders', 'Operators can create new project folders under your home directory.'),
       row('restrictToOrg', 'Restrict to my Claude organization', 'Only Claude accounts in the same organization as an admin can sign in.'))),
       h('div', { class: 'callout' }, 'Always on: sign-in is Claude-only and re-checked every minute; the server listens on 127.0.0.1 only; every write needs a signed-in session plus a CSRF header; deletes go to trash; config files are backed up to ~/.claude-manager/backups before every change.'));
   }
 
-  if (sub === 'risk') {
-    fill(body, h('div', { class: 'card' }, h('div', { class: 'loading' }, h('span', { class: 'spinner' }), ' Scanning every user skill, project skill and installed plugin…')));
-    const rows = await api('/api/security/risk');
-    let lvl = '';
-    const holder = h('div', { class: 'card' });
-    const counts = l => rows.filter(r => r.level === l).length;
-    fill(body, h('div', { class: 'toolbar' }, h('select', { class: 'input', onchange: e => { lvl = e.target.value; draw(); } }, h('option', { value: '' }, `All (${rows.length})`), ['high', 'medium', 'low'].map(l => h('option', { value: l }, `${l} (${counts(l)})`))), h('span', { class: 'small muted right' }, 'Heuristic static scan, not a guarantee.')), holder);
-    function draw() {
-      fill(holder, table([
-        { label: 'Item', render: r => titled(r.name, [...new Set(r.findings.map(f => f.msg))].slice(0, 3).join(' · ')) },
-        { label: 'Kind', render: r => h('span', { class: 'badge' }, r.kind) },
-        { label: 'Scope', render: r => scopeBadge(r.scope, r.projectPath) },
-        { label: 'Risk', render: r => riskBadge(r.level) },
-        { label: 'Score', num: true, render: r => r.score },
-        { label: 'Signals', render: r => h('span', { class: 'small muted' }, [r.hooks && 'hooks', r.mcpServers.length && `${r.mcpServers.length} MCP`, r.scripts && `${r.scripts} scripts`, r.bashTool && 'Bash'].filter(Boolean).join(' · ') || '—') },
-      ], rows.filter(r => !lvl || r.level === lvl), { onRow: r => drawer({ title: r.name, sub: `${r.kind} · ${r.scope}`, body: riskSection(r) }) }));
-    }
-    draw();
-  }
+  if (sub === 'posture') await securityPosture(body);
+  if (sub === 'findings') await securityFindings(body);
 
   if (sub === 'audit') {
     const log = await api('/api/security/audit');

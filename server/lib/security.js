@@ -11,7 +11,7 @@ const path = require('path');
 const crypto = require('crypto');
 const FW = require('./frameworks');
 
-const METHOD_VERSION = 2;
+const METHOD_VERSION = 3;
 
 /* ------------------------------------------------------------------ rules ------------------------------------------------------------------ */
 // weight = points when found in fully-weighted context (hooks/config). sev = intrinsic severity of the behaviour.
@@ -88,7 +88,8 @@ const RULES = [
     fix: 'Use the narrowest permissions that work (e.g. 755 for executables, 644 for files).',
     map: { owasp: ['A05'], nist: ['AC-3', 'CM-6'], csf: ['PR.PS'], cwe: [732], stride: ['T'] } },
   { id: 'insecure-http', title: 'Plain-HTTP remote endpoint', sev: 'medium', weight: 10,
-    re: /["'](http:\/\/(?!localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])[a-z0-9.-]+\.[a-z]{2,}[^"']*)["']/i,
+    // XML/SVG namespace and schema identifiers are names, not endpoints that are ever fetched.
+    re: /(?<!xmlns(?::\w+)?["']?\s*[=:]\s*)["'](http:\/\/(?!localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|(?:www\.)?w3\.org\/|schemas\.(?:xmlsoap|microsoft|openxmlformats|android)\.|purl\.org\/|ns\.adobe\.com\/|xmlns\.com\/|json-schema\.org\/)[a-z0-9.-]+\.[a-z]{2,}[^"']*)["']/i,
     why: 'Traffic without TLS can be read or modified in transit, including tool results that reach the model.',
     fix: 'Use https:// endpoints.',
     map: { owasp: ['A02'], nist: ['SC-8'], csf: ['PR.DS'], cwe: [319], stride: ['I', 'T', 'S'] } },
@@ -139,6 +140,29 @@ function isMention(line, col) {
   if (/^\s*(#|\/\/|\*|\/\*|<!--|"""|''')/.test(line) || /\s(#|\/\/)\s/.test(before)) return true;
   const q = c => (before.match(new RegExp(`(?<!\\\\)${c}`, 'g')) || []).length % 2 === 1;
   return q('"') || q("'") || q('`');
+}
+
+/** Markdown that *describes* attacks (detection lists, labelled examples) rather than instructing them. Returns a Set of line numbers. */
+const DESCRIBE_CUE = /\b(detect(s|ed|ion)?|flag(s|ged)?|look(s|ing)? for|check(s|ing)? for|scan(s|ning)? for|watch(es)? for|patterns?|indicators?|e\.g\.|such as|examples?|red flags?|suspicious|malicious|attackers?|hijack(ing)?|injection|exfiltrat\w*|warning)\b/i;
+function describedLines(lines) {
+  const out = new Set();
+  const prose = t => t.replace(/`[^`]*`/g, ' ').replace(/\b[a-z][\w+.-]*:\/\/\S+/gi, ' ').replace(/\S+\.\S+\/\S*/g, ' ');
+  // A file with many descriptive lines is a catalogue of attacks (security docs, detection skills): its examples are illustrations.
+  const catalogue = lines.filter(l => DESCRIBE_CUE.test(prose(l))).length >= 5;
+  let inFence = false, fenceDescribed = false, lastProse = '';
+  lines.forEach((ln, i) => {
+    const t = ln.trim();
+    if (/^(```|~~~)/.test(t)) {
+      if (!inFence) { inFence = true; fenceDescribed = catalogue || DESCRIBE_CUE.test(prose(lastProse)); } else inFence = false;
+      if (fenceDescribed) out.add(i + 1);
+      return;
+    }
+    if (inFence) { if (fenceDescribed) out.add(i + 1); return; }
+    if (t) lastProse = t;
+    const spans = (t.match(/`[^`]+`|"[^"]+"/g) || []).length;
+    if (DESCRIBE_CUE.test(prose(t)) || (spans >= 3 && /^[-*\d|]/.test(t))) out.add(i + 1);
+  });
+  return out;
 }
 
 async function walk(dir, out = [], depth = 0) {
@@ -207,6 +231,7 @@ async function scan(dir, meta = {}) {
     if (!text) continue;
     if (/^SKILL\.md$|\/SKILL\.md$/.test(relPosix) && /allowed-tools:[^\n]*\bBash\b/.test(text)) bashTool = true;
     const lines = text.split('\n');
+    const described = /\.(md|mdx|markdown|txt)$/i.test(relPosix) ? describedLines(lines) : null;
     for (const r of RULES) {
       const g = new RegExp(r.re.source, r.re.flags.includes('g') ? r.re.flags : r.re.flags + 'g');
       let m, n = 0;
@@ -217,7 +242,7 @@ async function scan(dir, meta = {}) {
         const line = lines[lineNo - 1] || '';
         const col = m.index - text.lastIndexOf('\n', m.index - 1) - 1;
         const codeCtx = ctx === 'hook' || ctx === 'script' || ctx === 'test';
-        occurrences.push({ rule: r.id, file: relPosix, line: lineNo, context: ctx, mention: codeCtx && isMention(line, col), excerpt: line.trim().slice(0, 220) });
+        occurrences.push({ rule: r.id, file: relPosix, line: lineNo, context: ctx, mention: codeCtx ? isMention(line, col) : !!described?.has(lineNo), described: !codeCtx && !!described?.has(lineNo), excerpt: line.trim().slice(0, 220) });
         if (r.id === 'network-fetch' && (ctx === 'hook' || ctx === 'script')) network = true;
       }
     }
@@ -268,11 +293,11 @@ function analyze({ root, meta, inventory, occurrences, hooks, mcp, bashTool, net
 
   const breakdown = [
     ...capabilities.map(c => ({ kind: 'capability', factor: c.label, evidence: c.evidence, base: c.points, mult: 1, points: c.points, why: c.why })),
-    ...rules.map(r => ({ kind: 'finding', rule: r.id, factor: r.title, severity: r.severity, evidence: `${r.counted.file}${r.counted.line ? `:${r.counted.line}` : ''}`, context: r.counted.context, mention: r.counted.mention, base: r.weight, mult: r.counted.mult, points: r.points, others: r.total - 1, why: r.why })),
+    ...rules.map(r => ({ kind: 'finding', rule: r.id, factor: r.title, severity: r.severity, evidence: `${r.counted.file}${r.counted.line ? `:${r.counted.line}` : ''}`, context: r.counted.context, mention: r.counted.mention, described: r.counted.described, base: r.weight, mult: r.counted.mult, points: r.points, others: r.total - 1, why: r.why })),
   ];
   const score = Math.round(breakdown.reduce((a, b) => a + b.points, 0));
   // Severity floor: a critical behaviour in executable context is never rated below high.
-  const execCritical = rules.some(r => r.severity === 'critical' && ['hook', 'script', 'config'].includes(r.counted.context) && !r.counted.mention);
+  const execCritical = rules.some(r => r.severity === 'critical' && ['hook', 'script', 'config', 'instruction'].includes(r.counted.context) && !r.counted.mention);
   let level = levelOf(score);
   const floorApplied = execCritical && (level === 'low' || level === 'medium');
   if (floorApplied) level = 'high';
@@ -304,7 +329,7 @@ function explain({ score, level, rules, capabilities, inventory, contextSummary,
   out.push(`Score ${score} = ${capabilities.length} capability factor(s) + ${rules.length} distinct finding type(s). Each finding type counts once, by its strongest occurrence, weighted by where it occurs.`);
   out.push(`Rated ${level.toUpperCase()} because ${level === 'low' ? `the score is below ${t.medium}` : level === 'medium' ? `the score is between ${t.medium} and ${t.high - 1}` : level === 'high' ? (floorApplied ? 'a critical behaviour appears in executable code (severity floor)' : `the score is between ${t.high} and ${t.critical - 1}`) : `the score is ${t.critical} or more`}.`);
   const top = rules.filter(r => r.points >= 10).slice(0, 3);
-  if (top.length) out.push(`Biggest contributors: ${top.map(r => `${r.title.toLowerCase()} (${r.points} pts, ${CONTEXTS[r.counted.context].label.toLowerCase()}${r.counted.mention ? ', quoted in a string/comment' : ''})`).join('; ')}.`);
+  if (top.length) out.push(`Biggest contributors: ${top.map(r => `${r.title.toLowerCase()} (${r.points} pts, ${CONTEXTS[r.counted.context].label.toLowerCase()}${r.counted.mention ? (r.counted.described ? ', inside text that describes attacks' : ', quoted in a string/comment') : ''})`).join('; ')}.`);
   const caps = capabilities.filter(c => c.points >= 10);
   if (caps.length) out.push(`Capabilities add ${caps.reduce((a, c) => a + c.points, 0)} pts: ${caps.map(c => c.label.toLowerCase()).join(', ')}.`);
   out.push(`${inventory.length} files inspected: ${Object.entries(contextSummary).filter(([, n]) => n).map(([c, n]) => `${n} ${CONTEXTS[c].label.toLowerCase()}`).join(', ')}.`);
@@ -421,7 +446,7 @@ function toMarkdown(item, r) {
   L.push(`# Security report: ${item.name}`, '', `- Kind: ${item.kind} · Scope: ${item.scope}${item.marketplace ? ` · Marketplace: ${item.marketplace}` : ''}`, `- Path: \`${r.path}\``, `- Scanned: ${r.scannedAt} (method v${r.methodVersion})`, `- **Rating: ${r.level.toUpperCase()} — score ${r.score}** (low <20 · medium 20–49 · high 50–79 · critical ≥80)`, '');
   L.push('## Why this rating', '', ...r.explanation.map(x => `- ${x}`), '');
   L.push('## Score breakdown', '', '| Factor | Evidence | Base | × Context | Points |', '|---|---|---:|---:|---:|');
-  for (const b of r.breakdown) L.push(`| ${b.factor} | ${String(b.evidence).replace(/\|/g, '\\|').slice(0, 120)}${b.context ? ` (${b.context}${b.mention ? ', quoted' : ''})` : ''} | ${b.base} | ${b.mult} | ${b.points} |`);
+  for (const b of r.breakdown) L.push(`| ${b.factor} | ${String(b.evidence).replace(/\|/g, '\\|').slice(0, 120)}${b.context ? ` (${b.context}${b.mention ? (b.described ? ', described' : ', quoted') : ''})` : ''} | ${b.base} | ${b.mult} | ${b.points} |`);
   L.push(`| **Total** | | | | **${r.score}** |`, '');
   L.push('## Threat model (STRIDE)', '', '| ID | STRIDE | Threat | L | I | Risk |', '|---|---|---|---|---|---|');
   for (const t of r.threats.filter(t => t.applicable)) L.push(`| ${t.id} | ${t.stride} | ${t.title} | ${t.likelihood} | ${t.impact} | ${t.risk} |`);
@@ -432,7 +457,7 @@ function toMarkdown(item, r) {
   L.push('## Findings', '');
   for (const f of r.rules) {
     L.push(`### ${f.title} — ${f.severity} · ${f.points} pts`, '', f.why, '', `Fix: ${f.fix}`, '', `Mapped to: ${f.tags.map(x => `${x.id}${x.name ? ` (${x.name})` : ''}`).join(', ')}`, '');
-    for (const o of f.occurrences.slice(0, 15)) L.push(`- \`${o.file}${o.line ? `:${o.line}` : ''}\` [${o.context}${o.mention ? ', quoted' : ''}] ${o.points} pts — \`${o.excerpt.replace(/`/g, "'").slice(0, 140)}\``);
+    for (const o of f.occurrences.slice(0, 15)) L.push(`- \`${o.file}${o.line ? `:${o.line}` : ''}\` [${o.context}${o.mention ? (o.described ? ', described' : ', quoted') : ''}] ${o.points} pts — \`${o.excerpt.replace(/`/g, "'").slice(0, 140)}\``);
     if (f.total > 15) L.push(`- …and ${f.total - 15} more`);
     L.push('');
   }
