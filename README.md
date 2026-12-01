@@ -2,6 +2,8 @@
 
 <img src="public/favicon.svg" width="72" height="72" alt="Claude Code Manager logo">
 
+<p align="center"><a href="https://clearpointgt.in/"><img src="public/brand/cpgt-logo.png" alt="Clearpoint Global Technologies" width="260"></a></p>
+
 # Claude Code Manager
 
 **One local dashboard for everything Claude Code installs and remembers.**
@@ -204,7 +206,7 @@ Every plugin operation runs the real `claude plugin …` command as a **backgrou
 | **Catalog** | Every plugin your marketplaces offer, installed or not |
 | **SKILL.md files** | Copies each exported skill's `SKILL.md` into `skills/<user \| project/<name> \| plugin/<plugin>>/<skill>/SKILL.md` |
 
-Formats: **ZIP bundle** (`inventory.json` + `inventory.md` + one CSV per type, plus SKILL.md files), **JSON**, **Markdown** report, or **CSV** (one type → a `.csv`, several → a ZIP of CSVs). CSVs open directly in Excel, Numbers or Google Sheets (UTF-8 with BOM; cells starting with `= + - @` are escaped to block formula injection). Categories come from marketplace manifests or, failing that, Claude Code's own directory cache, so some plugins have none. Every export is recorded in the audit log.
+Formats: **Excel** (`.xlsx`: a Summary sheet plus one sheet per type, and a *Plugin components* sheet listing every sub-agent, command, skill, hook and MCP server; frozen header row and filters on every sheet), **PDF** (landscape tables, one section per type, with the components of each plugin), **ZIP bundle** (`inventory.json` + `inventory.md` + `inventory.xlsx` + one CSV per type, plus SKILL.md files), **JSON**, **Markdown** report, or **CSV** (one type → a `.csv`, several → a ZIP of CSVs). CSVs open directly in Excel, Numbers or Google Sheets (UTF-8 with BOM; cells starting with `= + - @` are escaped to block formula injection). Categories come from marketplace manifests or, failing that, Claude Code's own directory cache, so some plugins have none. Every export is recorded in the audit log.
 
 ### 🏪 Marketplaces
 | Action | Details | Role |
@@ -259,7 +261,19 @@ Import, auto-sync, search, read, rename locally, export (Markdown, JSON, or ever
 | **Threat model** | STRIDE threats TM-01…TM-09 with likelihood × impact heat map, a trust-boundary diagram, scenario, evidence, mitigations and mappings for each |
 | **Frameworks** | Every ATLAS / ATT&CK / OWASP / NIST / CWE / STRIDE item the package maps to and what triggered it |
 | **Files** | The full inventory (that's what "112 files" means): each file's context, type, size, exec / world-writable flags, matches and points; filter by context |
-| **Review** | Record *accepted*, *mitigated* or *needs action* with a note; disable the plugin/skill; download the report as Markdown or JSON |
+| **Review** | Record *accepted*, *mitigated* or *needs action* with a note; disable the plugin/skill; download the report as **PDF**, Markdown or JSON |
+
+#### 📄 Deep security report (PDF)
+
+**Security → Posture → Deep report (PDF)** builds one document for the whole machine:
+
+1. **Executive summary**: items and files scanned, counts per risk level, review progress, hooks and remote MCP endpoints, items that combine credential access with a network path.
+2. **All items, highest risk first**: score, level, top findings, high-risk threats and review status.
+3. **Fleet posture**: STRIDE totals and per-threat counts, OWASP LLM Top 10 (2025), MITRE ATLAS techniques, most common findings, hooks that auto-run, remote MCP endpoints with TLS status.
+4. **Item details**: for each medium/high/critical item (or every item), the full report: gauge, why-this-rating, capabilities, score breakdown, findings with `file:line` evidence, STRIDE heat map and threats, framework mappings and, optionally, the file inventory.
+5. **Appendix**: the scoring method, context multipliers and every rule with its framework mappings.
+
+The PDF has bookmarks, page numbers and clickable framework links. Each item's own report can also be downloaded as PDF from its drawer. Generation is audit-logged.
 
 #### How a score is calculated (method v3)
 
@@ -279,7 +293,7 @@ score = capability points + Σ over finding types ( rule weight × context multi
 
 ## 🔐 Sign in with Claude
 
-Access is **Claude-only**: there are no local passwords and no API tokens.
+Sign in with Claude, or with your organization's [single sign-on](#-single-sign-on-oidc). There are no local passwords and no API tokens.
 
 ```mermaid
 sequenceDiagram
@@ -330,6 +344,28 @@ sequenceDiagram
 **Locked out?** Run `npm run reset-access` and restart. The next Claude account to sign in becomes the admin. Your data, trash and audit log are kept.
 
 > **Threat model, in plain words:** the dashboard trusts the Claude account signed in to Claude Code **for the OS user running the server**. Anyone who can already use your OS account can use Claude Code as you, and the dashboard doesn't change that. The server listens only on `127.0.0.1`. On a machine shared with other people, run it under your own OS account and don't expose the port.
+
+---
+
+## 🔑 Single sign-on (OIDC)
+
+Besides Claude sign-in, people can sign in with your organization's identity provider. Admins set it up under **Security → Single sign-on**.
+
+1. In your identity provider, create a **Web / OpenID Connect** application.
+2. Register this redirect URI: `http://127.0.0.1:4317/api/auth/sso/callback` (use your `CCM_PORT`).
+3. Copy the client ID (and secret, if the app has one) into the dashboard, set the issuer, **Save**, then **Test connection**.
+
+| Provider | Issuer URL |
+|---|---|
+| Google Workspace | `https://accounts.google.com` |
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` |
+| Okta | `https://<your-domain>.okta.com` (or a custom authorization server) |
+| Auth0, Keycloak, others | The issuer from the provider's `/.well-known/openid-configuration` |
+
+- **Flow:** authorization code with PKCE (S256), `state` and `nonce`. The ID token's signature is checked against the provider's JWKS (RS/PS/ES256–512; `none` and HMAC are refused), along with issuer, audience, `azp`, expiry and nonce.
+- **Who gets in:** the email must be on **Accounts & roles**, unless **New users** auto-adds people from the **allowed domains** as viewer or operator. Admins are always added by an admin.
+- **Require single sign-on** hides and refuses "Sign in with Claude". Sign in with SSO once before you turn it on.
+- The settings, including the client secret, are stored in `~/.claude-manager/sso.json` (mode 600). The secret is never sent back to the browser.
 
 ---
 
@@ -396,6 +432,13 @@ The **security scan** is a static, explainable heuristic. It tells you what's wo
 - **Contrast:** text and buttons use the darker steps (for example `primary-a30` `#387500` behind white text) so they stay readable. `primary-a0` is the brand and highlight colour.
 - **Themes:** light, and a dark theme derived from the same palette. It follows your OS setting, or use the **Theme** toggle.
 
+**Design system v1.0 export.** One self-contained HTML file (fonts embedded, no scripts, works offline) documenting the whole visual language: principles, colour palette with contrast against white and black, semantic tokens resolved in light and dark, WCAG contrast of every text/background pair the components use, typography and type scale, spacing, radius, elevation, z-index layers, layout and breakpoints, motion, all icons, **every component rendered live in both themes with its HTML**, patterns, the `app.js` UI helpers, content and voice, a CSS class index and the full token reference. It is generated from `public/app.css` and `public/app.js`, so it never drifts from the app.
+
+- In the dashboard: sidebar → **Design system**.
+- From the command line: `npm run design-system` → `docs/design-system/claude-code-manager-design-system-v1.0.html`.
+
+Alignment with the corporate CPGT design system is planned; see [`TODO.md`](TODO.md).
+
 ---
 
 ## 🔌 HTTP API
@@ -417,7 +460,7 @@ Every endpoint is under `/api`. Writes are `POST` with a JSON body and need the 
 | POST | `/plugins/uninstall` | admin | Uninstall |
 | POST | `/plugins/uninstall-bulk` | admin | `{ items: [{ id, scope, projectPath }], keepData, confirm: "uninstall N plugins" }` → one job |
 | POST | `/plugins/toggle-bulk` | operator | `{ items, enabled }` → one job |
-| POST | `/export` | viewer | `{ types: [plugins, skills, marketplaces, catalog], format: zip\|json\|md\|csv, skillFiles, ids? }` → file download |
+| POST | `/export` | viewer | `{ types: [plugins, skills, marketplaces, catalog], format: zip\|json\|md\|csv\|xlsx\|pdf, skillFiles, ids? }` → file download |
 | GET | `/marketplaces` | viewer | List |
 | POST | `/marketplaces/add` · `update` · `repair` | operator | Manage |
 | POST | `/marketplaces/remove` | admin | Remove |
@@ -441,8 +484,23 @@ Every endpoint is under `/api`. Writes are `POST` with a JSON body and need the 
 | GET | `/security/audit` | viewer | Audit log |
 | GET | `/security/posture[?refresh=1]` | viewer | Fleet posture: aggregates + one row per item |
 | GET | `/security/item?id=[&refresh=1]` | viewer | Full report for one item: score breakdown, findings, threats, frameworks, files, review |
-| GET | `/security/report?id=&format=md\|json` | viewer | Download the report |
+| GET | `/security/report?id=&format=md\|json\|pdf` | viewer | Download one item's report |
+| GET | `/security/fleet-report?detail=risky\|all[&files=1][&refresh=1]` | viewer | Deep security report for every item (PDF) |
+| GET | `/design-system` | viewer | Design system v1.0 as one HTML file |
 | POST | `/security/review` | operator | `{ id, status: accepted\|mitigated\|needs-action\|unreviewed, note }` |
+| GET | `/origins/plugins` | viewer | Every plugin from every source, with origin, scope, loaded state and running Claude sessions |
+| POST | `/origins/plugins/remove` | admin | `{ key, confirm, purgeCache }`: remove one entry the way its origin requires |
+| POST | `/origins/plugins/toggle` | operator | `{ key, enabled }`: enable/disable, or decline/allow an account plugin |
+| POST | `/origins/plugins/remove-bulk` | admin | `{ keys[], confirm: "remove N plugins" }` |
+| GET | `/xdr/plan?id=` | viewer | Response plan for an item: contain / remove / fix / harden / manual actions |
+| POST | `/xdr/apply` | operator* | `{ id, actions[], confirm, markMitigated }` (*each action checks its own role) |
+| POST | `/xdr/contain` | admin | `{ ids[], confirm: "contain N items" }`: disable many items |
+| GET | `/xdr/history` | viewer | Recorded responses |
+| POST | `/xdr/undo` | admin | `{ rid }`: reverse a response |
+| GET | `/auth/sso/status` | none | Whether SSO is on and required |
+| GET | `/auth/sso/start`, `/auth/sso/callback` | none | Browser redirects of the OIDC flow |
+| GET/POST | `/security/sso` | admin | Read / save SSO settings (secret is write-only) |
+| POST | `/security/sso/test` | admin | Fetch the provider's discovery document and keys |
 | GET | `/trash` | viewer | Trash contents |
 | POST | `/trash/restore` / `/trash/purge` | operator / admin | Restore / purge |
 
@@ -477,7 +535,11 @@ server/
   lib/security.js     scanner: inventory → context → rules → score → STRIDE threat model
   lib/frameworks.js   MITRE ATLAS / ATT&CK, OWASP, NIST, CWE catalogues and links
   lib/secops.js       fleet posture, per-item reports, reviews
-  lib/inventory.js    inventory export: plugin components, skills, marketplaces → JSON / Markdown / CSV / ZIP
+  lib/inventory.js    inventory export: plugin components, skills, marketplaces → JSON / Markdown / CSV / Excel / PDF / ZIP
+  lib/reports.js      PDF security reports (item + deep fleet report) and inventory PDF / Excel
+  lib/pdf.js          dependency-free PDF writer: text, tables, pills, links, bookmarks, page numbers
+  lib/xlsx.js         dependency-free Excel (.xlsx) writer: styled header, frozen panes, filters
+  lib/designsystem.js design system v1.0 HTML export, generated from app.css / app.js
   lib/jobs.js         background CLI jobs
   lib/audit.js        audit log
   lib/fsutil.js       atomic writes, backups, trash, path safety, frontmatter
@@ -487,6 +549,50 @@ public/
 ```
 
 ---
+
+## 🧪 Tests
+
+```bash
+npm test
+```
+
+Runs `test/*.test.js` with Node's built-in test runner (no dependencies):
+
+- **Unit**: PDF writer (wrapping, pagination, valid cross-reference table), Excel writer (package parts, frozen header, filters, formula-like text stays text), zip round trip, path safety, the security scanner, report builders, design-system colour resolution and contrast.
+- **Integration**: starts the real server on a random port with a temporary `HOME` and a fake `claude` CLI, then checks sign-in, CSRF/Origin/Host protections, role enforcement, the security regressions fixed in this version, and every export (Excel, PDF, deep report, design system). Your real `~/.claude` is never touched.
+
+---
+
+## 🧯 Where plugins and skills come from, and why some won't uninstall
+
+Claude Code builds its plugin list from several places, but `claude plugin uninstall` only knows one of them (`~/.claude/plugins/installed_plugins.json`). Everything else answers *"Plugin … not found"*. **Plugins → All sources** shows every entry with its origin and removes each one the way that works:
+
+| Origin | What it is | How the dashboard removes it |
+|---|---|---|
+| **Built-in** (`…@builtin`) | Ships inside Claude Code | Disable only; it can't be uninstalled |
+| **Installed** | Recorded in `installed_plugins.json` | `claude plugin uninstall`, run in its scope and project folder |
+| **Orphaned** | Installed for a project folder that was deleted or moved; the CLI must run inside that folder, so it fails | Removes the stale record and moves the cached files to the trash |
+| **Settings only** | Switched on in a `settings.json` `enabledPlugins` entry but never installed | Deletes that key from the settings file (backed up) |
+| **claude.ai account** | Synced from your account's marketplace (e.g. the Anthropic directory) to every machine | **Declines** it on this machine (`declinedPlugins` in `~/.claude.json`); remove it in claude.ai to remove it everywhere |
+| **Leftover files** | Cache folders nothing refers to | Moves them to the trash |
+
+Skills have origins too: local folders; links made by **`npx skills`** (the real copy is in `~/.agents/skills`, shared with other agents, and deleting can remove the link only or the shared copy and its lock entry as well); **broken links** (now deletable); and **account skills** synced from claude.ai (`~/.claude/skills/synced/…`, read-only: Claude Code downloads them again, so turn them off in claude.ai).
+
+**Running sessions.** Claude Code loads plugins when a session starts and keeps `~/.claude.json` in memory, rewriting it as it runs. The dashboard warns when sessions are running. Changes apply to new sessions. If a change to `~/.claude.json` (declines, trust) is undone, close Claude Code, apply it again, then reopen it. Slash commands such as `/init`, `/review` and `/security-review` are compiled into Claude Code itself and are not files you can remove.
+
+## 🛡️ Respond: contain, remove, remediate (XDR)
+
+Every item in **Security → Findings** has a **Respond** tab with a plan built from its findings and origin:
+
+| Group | Actions |
+|---|---|
+| **Contain** | Disable (skill override, plugin disable, or decline for account plugins) |
+| **Remove** | Remove the way its origin requires; for `npx skills` links, optionally everywhere |
+| **Fix the files** (your own skills only) | Remove world-writable bits; strip `Bash` grants from `allowed-tools` |
+| **Harden Claude Code** (machine-wide) | Add `permissions.deny` rules for SSH keys, cloud credentials and `.env` files; block bypass-permissions mode; deny writes to Claude settings files |
+| **Needs a person** | Each remaining finding with its fix and the file to look at |
+
+Each action checks its own role (operator or admin), destructive ones need the typed item name, and everything is backed up or moved to the trash. **Security → Responses** lists every response with **Undo**. After a fix, the item is rescanned and its review marked *mitigated* (optional). **Posture → Contain critical & high** disables every critical and high item in one step.
 
 ## 🩺 Troubleshooting
 
@@ -501,6 +607,9 @@ public/
 | `claude: command not found` in jobs | Start the server with `CLAUDE_BIN=$(which claude)`, or fix `PATH` in your service file. |
 | Port already in use | `CCM_PORT=4318 npm start` |
 | Restore something I deleted | **Security → Trash → Restore** |
+| `claude plugin uninstall` says "not found", or fails for a project | See [Where plugins and skills come from](#-where-plugins-and-skills-come-from-and-why-some-wont-uninstall), then use **Plugins → All sources**. |
+| SSO: "This sign-in link expired or was already used" | Start again from the sign-in page; links are single-use and expire after 10 minutes, and a server restart clears them. |
+| SSO: "…ID token audience does not match" | The client ID in the dashboard is not the one the provider issued the token for. |
 
 ---
 
@@ -508,4 +617,4 @@ public/
 
 MIT for the code. Figtree is licensed under the SIL Open Font License 1.1 (`public/fonts/OFL.txt`).
 
-<div align="center"><sub>Not affiliated with Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.</sub></div>
+<div align="center"><sub>A <a href="https://clearpointgt.in/">Clearpoint Global Technologies (CPGT)</a> product. CPGT and the Clearpoint Global Technologies logo are trademarks of Clearpoint Global Technologies.<br>Not affiliated with Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.</sub></div>

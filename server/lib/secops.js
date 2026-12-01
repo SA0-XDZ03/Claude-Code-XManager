@@ -7,6 +7,7 @@ const P = require('./paths');
 const security = require('./security');
 const skills = require('./skills');
 const plugins = require('./plugins');
+const origins = require('./origins');
 const FW = require('./frameworks');
 const { readJson, writeJson, exists, httpError } = require('./fsutil');
 
@@ -14,17 +15,33 @@ const REVIEWS = path.join(P.MANAGER_DIR, 'security-reviews.json');
 const TTL = 10 * 60 * 1000;
 const cache = new Map(); // id -> { at, result }
 
+/**
+ * Everything Claude Code can load: user/project/account skills, and plugins from every origin except leftovers and
+ * declined account plugins (not loaded, and scanning ~150 cached folders would make the posture slow).
+ * Each item carries its origin so the response actions know how to disable or remove it.
+ */
 async function items() {
-  const [sk, pl] = await Promise.all([skills.list({ includePlugins: false }), plugins.listInstalled().catch(() => [])]);
+  const [sk, inv] = await Promise.all([skills.list({ includePlugins: false }), origins.pluginInventory().catch(() => ({ rows: [] }))]);
   const out = [];
-  for (const s of sk) out.push({ id: security.idOf(s.path), kind: 'skill', name: s.name, scope: s.scope, projectPath: s.projectPath, path: s.path, key: s.key, enabled: s.enabled, source: s.source?.source || (s.isGit ? 'git checkout' : null) });
-  const seen = new Set();
-  for (const p of pl) {
-    if (seen.has(p.installPath)) continue; seen.add(p.installPath);
-    if (!await exists(p.installPath)) continue;
-    out.push({ id: security.idOf(p.installPath), kind: 'plugin', name: p.id, scope: p.scope, projectPath: p.projectPath, path: p.installPath, marketplace: p.marketplace, version: p.version, commit: p.gitCommitSha, enabled: p.enabled });
+  for (const s of sk) {
+    if (s.origin === 'broken-link') continue;
+    out.push({ id: security.idOf(s.path), kind: 'skill', name: s.name, scope: s.scope, projectPath: s.projectPath, path: s.path, key: s.key, enabled: s.enabled, active: s.enabled, origin: s.origin, linkTarget: s.linkTarget, readOnly: !!s.readOnly, source: s.lock?.source || s.source?.source || (s.isGit ? 'git checkout' : s.scope === 'account' ? 'claude.ai account' : null) });
+  }
+  const seen = new Map();
+  for (const p of inv.rows) {
+    if (!['installed', 'orphaned', 'enabled-only', 'account'].includes(p.origin) || (p.origin === 'account' && p.declined)) continue;
+    if (!p.installPath || !await exists(p.installPath)) continue;
+    const prev = seen.get(p.installPath);
+    if (prev) { prev.instances.push(p.key); if (p.active && !prev.active) Object.assign(prev, { pluginKey: p.key, origin: p.origin, scope: p.scope, projectPath: p.projectPath, enabled: p.enabled, active: true }); continue; }
+    const it = { id: security.idOf(p.installPath), kind: 'plugin', name: p.id, scope: p.scope, projectPath: p.projectPath, path: p.installPath, marketplace: p.marketplace, version: p.version, enabled: p.enabled, active: p.active, origin: p.origin, pluginKey: p.key, instances: [p.key] };
+    seen.set(p.installPath, it); out.push(it);
   }
   return out;
+}
+async function itemById(id) {
+  const it = (await items()).find(x => x.id === id);
+  if (!it) throw httpError(404, 'Item not found (it may have been removed). Refresh the list.');
+  return it;
 }
 
 async function scanItem(item, force) {
@@ -78,9 +95,10 @@ async function posture({ force = false } = {}) {
     for (const m of r.mcpServers.filter(m => m.remote)) agg.remoteMcp.push({ id: it.id, plugin: it.name, server: m.name, url: m.target, tls: m.tls });
     if (r.threats.find(t => t.id === 'TM-04' && t.applicable && t.likelihood !== 'L')) agg.exfil.push({ id: it.id, name: it.name });
     rows.push({
-      id: it.id, kind: it.kind, name: it.name, scope: it.scope, projectPath: it.projectPath, marketplace: it.marketplace, enabled: it.enabled, key: it.key,
+      id: it.id, kind: it.kind, name: it.name, scope: it.scope, projectPath: it.projectPath, marketplace: it.marketplace, enabled: it.enabled, key: it.key, origin: it.origin, active: it.active, readOnly: it.readOnly,
       score: r.score, level: r.level, files: r.files, scripts: r.scripts, hooks: r.hookList.length, mcp: r.mcpServers.length, remoteMcp: r.mcpServers.filter(m => m.remote).length,
       top: r.rules.filter(f => f.severity !== 'info').slice(0, 3).map(f => f.title),
+      rules: r.rules.map(f => f.id), // every finding type, for filtering (top is only the 3 biggest non-info ones)
       threatsHigh: r.threats.filter(t => t.risk === 'high').length,
       owaspLlm: (r.frameworks.grouped.owaspLlm || []).map(t => t.id), atlas: (r.frameworks.grouped.atlas || []).map(t => t.id),
       review: rev,
@@ -108,6 +126,20 @@ async function report(id) {
   return { item, markdown: security.toMarkdown(item, r) };
 }
 
+/** Posture plus the full report of every item, for the deep security report. */
+async function fleet({ force = false } = {}) {
+  const p = await posture({ force });
+  const list = await items();
+  const revs = await reviews();
+  const details = [];
+  for (const it of list) {
+    const c = cache.get(it.id);
+    if (!c) continue; // failed to scan: already absent from the posture
+    details.push({ item: it, report: c.result, review: reviewState(revs[it.id], c.result) });
+  }
+  return { posture: p, details };
+}
+
 const STATUSES = ['accepted', 'mitigated', 'needs-action', 'unreviewed'];
 async function setReview(session, { id, status, note }) {
   if (!STATUSES.includes(status)) throw httpError(400, 'Status must be accepted, mitigated, needs-action or unreviewed');
@@ -119,4 +151,4 @@ async function setReview(session, { id, status, note }) {
   return reviewState(all[id], r);
 }
 
-module.exports = { items, posture, detail, report, setReview, invalidate: () => cache.clear() };
+module.exports = { items, itemById, scanItem, reviews, reviewState, posture, fleet, detail, report, setReview, invalidate: () => cache.clear() };

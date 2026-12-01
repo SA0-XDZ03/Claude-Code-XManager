@@ -6,6 +6,7 @@ const P = require('./paths');
 const jobs = require('./jobs');
 const security = require('./security');
 const auth = require('./auth');
+const origins = require('./origins');
 const { readJson, writeJson, exists, moveToTrash, safeName, within, httpError, parseFrontmatter, dirSize } = require('./fsutil');
 
 const SETTINGS_LOCAL = path.join(P.CLAUDE_DIR, 'settings.local.json');
@@ -51,7 +52,10 @@ async function listDir(root, scope, extra = {}) {
   const out = [];
   for (const e of ents) {
     if (!(e.isDirectory() || e.isSymbolicLink()) || e.name.startsWith('.')) continue;
-    out.push({ ...(await readSkill(path.join(root, e.name))), scope, ...extra });
+    const dir = path.join(root, e.name);
+    if (dir === origins.ACCOUNT_SKILLS) continue; // container of account-synced skills, listed separately
+    const o = scope === 'plugin' ? { origin: 'plugin' } : await origins.skillOrigin(dir);
+    out.push({ ...(await readSkill(dir)), scope, ...extra, origin: o.origin, linkTarget: o.target, lock: o.lock });
   }
   return out;
 }
@@ -60,6 +64,8 @@ async function list({ includePlugins = true } = {}) {
   const overrides = (await readJson(SETTINGS_LOCAL, {})).skillOverrides || {};
   const all = [...await listDir(P.SKILLS_DIR, 'user')];
   for (const pp of await projectPaths()) all.push(...await listDir(path.join(pp, '.claude', 'skills'), 'project', { projectPath: pp }));
+  // Skills synced from the claude.ai account: managed there, read-only here.
+  for (const dir of await origins.accountSkillDirs()) all.push({ ...(await readSkill(dir)), scope: 'account', readOnly: true, origin: 'account' });
   if (includePlugins) {
     const inst = (await readJson(P.INSTALLED_PLUGINS, { plugins: {} })).plugins || {};
     const seen = new Set();
@@ -69,7 +75,7 @@ async function list({ includePlugins = true } = {}) {
     }
   }
   for (const s of all) {
-    const key = s.scope === 'plugin' ? `${s.plugin.split('@')[0]}:${s.name}` : s.name;
+    const key = s.scope === 'plugin' ? `${s.plugin.split('@')[0]}:${s.name}` : s.scope === 'account' ? `account:${s.name}` : s.name;
     s.key = key;
     s.enabled = overrides[key] !== 'off';
   }
@@ -106,6 +112,14 @@ async function getPluginSkill(dir) {
   return { ...(await readSkill(dir)), scope: 'plugin', readOnly: true, content: await fsp.readFile(path.join(dir, 'SKILL.md'), 'utf8').catch(() => '') };
 }
 
+/** Skills synced from the claude.ai account are read-only here. */
+async function getAccountSkill(dir) {
+  const d = path.resolve(String(dir || ''));
+  if (!d.startsWith(origins.ACCOUNT_SKILLS + path.sep)) throw httpError(400, 'Not an account skill path');
+  if (!(await origins.accountSkillDirs()).includes(d)) throw httpError(404, 'Skill not found');
+  return { ...(await readSkill(d)), scope: 'account', readOnly: true, origin: 'account', content: await fsp.readFile(path.join(d, 'SKILL.md'), 'utf8').catch(() => '') };
+}
+
 function template(name, description, body) {
   const desc = String(description || '').replace(/\n/g, ' ').trim();
   return `---\nname: ${name}\ndescription: ${JSON.stringify(desc)}\n---\n\n${body || `# ${name}\n\nDescribe when and how Claude should use this skill.\n`}`;
@@ -132,10 +146,14 @@ async function save({ scope, projectPath, name, content }) {
   return readSkill(dir);
 }
 
-async function remove({ scope, projectPath, name }) {
+/**
+ * Remove a user/project skill (to the trash). For links created by `npx skills`, `everywhere` also trashes the shared
+ * copy in ~/.agents/skills and its lock entry (other AI agents that use that folder lose it too).
+ * Broken links can be removed as well (existence is checked with lstat, not by following the link).
+ */
+async function remove({ scope, projectPath, name, everywhere = false }) {
   const dir = resolve(scope, projectPath, name);
-  if (!await exists(dir)) throw httpError(404, 'Skill not found');
-  return moveToTrash(dir, 'skill', `${name} (${scope})`);
+  return origins.removeSkill(dir, { everywhere: !!everywhere, label: `${name} (${scope})` });
 }
 
 async function setEnabled({ key, enabled }) {
@@ -232,16 +250,23 @@ async function updateSkill(session, { scope, projectPath, name }) {
   }
   const src = await readJson(path.join(dir, '.ccm-source.json'));
   if (!src) throw httpError(409, 'No update source recorded for this skill (it was not installed through the dashboard and is not a git checkout)');
+  const { restoreTrash } = require('./fsutil');
   const trashId = await moveToTrash(dir, 'skill', `${name} (pre-update)`);
-  try {
-    const res = await installFrom(session, { source: src.source, subpath: src.subpath, scope, projectPath });
-    return { mode: 'reinstall', results: res, previousVersionInTrash: trashId };
-  } catch (e) { const { restoreTrash } = require('./fsutil'); await restoreTrash(trashId).catch(() => {}); throw e; }
+  let res;
+  try { res = await installFrom(session, { source: src.source, subpath: src.subpath, scope, projectPath }); }
+  catch (e) { await restoreTrash(trashId).catch(() => {}); throw e; }
+  // A blocked (policy), skipped or renamed reinstall must not leave the user without the skill: put the old copy back.
+  const mine = res.find(r => r.name === name);
+  if (mine?.status !== 'installed') {
+    await restoreTrash(trashId);
+    const why = mine ? `${mine.status}${mine.reason ? `: ${mine.reason}` : ''}` : 'the source no longer provides a skill with this name';
+    throw Object.assign(httpError(409, `Update not applied (${why}). The installed version was kept.`), { results: res });
+  }
+  return { mode: 'reinstall', results: res, previousVersionInTrash: trashId };
 }
 
-async function scan({ scope, projectPath, name, dir }) {
-  const d = dir ? dir : resolve(scope, projectPath, name);
-  return security.scan(d, { kind: 'skill', scope, name });
+async function scan({ scope, projectPath, name }) {
+  return security.scan(resolve(scope, projectPath, name), { kind: 'skill', scope, name });
 }
 
-module.exports = { list, get, getPluginSkill, create, save, remove, setEnabled, repair, installFrom, updateSkill, scan, projectPaths };
+module.exports = { getAccountSkill, list, get, getPluginSkill, create, save, remove, setEnabled, repair, installFrom, updateSkill, scan, projectPaths };

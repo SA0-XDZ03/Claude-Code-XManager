@@ -150,7 +150,9 @@ function exportDialog({ types = ['plugins', 'skills', 'marketplaces'], ids = nul
   ];
   const boxes = Object.fromEntries(TYPE_INFO.map(([k]) => [k, h('input', { type: 'checkbox', checked: types.includes(k) })]));
   const fmt = h('select', { class: 'input' },
-    h('option', { value: 'zip' }, 'ZIP bundle: JSON + Markdown + CSV per type'),
+    h('option', { value: 'xlsx' }, 'Excel workbook (.xlsx): one sheet per type'),
+    h('option', { value: 'pdf' }, 'PDF report: tables and plugin components'),
+    h('option', { value: 'zip' }, 'ZIP bundle: JSON + Markdown + Excel + CSV per type'),
     h('option', { value: 'json' }, 'JSON (everything, machine-readable)'),
     h('option', { value: 'md' }, 'Markdown report'),
     h('option', { value: 'csv' }, 'CSV spreadsheet (one type) / ZIP of CSVs (several)'));
@@ -243,6 +245,30 @@ async function workspaceOptions(selected) {
 function download(url) { const a = h('a', { href: url, download: '' }); document.body.append(a); a.click(); a.remove(); }
 
 /* ============ pages ============ */
+/* ---------- CPGT brand (Clearpoint Global Technologies; logo and name are trademarks of CPGT) ---------- */
+const CPGT = { name: 'Clearpoint Global Technologies', short: 'CPGT', url: 'https://clearpointgt.in/', tm: 'CPGT and the Clearpoint Global Technologies logo are trademarks of Clearpoint Global Technologies.' };
+function cpgtLogo(width) {
+  return [h('img', { class: 'cpgt-logo on-light', src: '/brand/cpgt-logo.png', alt: CPGT.name, width }), h('img', { class: 'cpgt-logo on-dark', src: '/brand/cpgt-logo-dark.png', alt: CPGT.name, width })];
+}
+const extLink = (href, ...kids) => h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, ...kids);
+
+/* ---------- where things come from ---------- */
+const ORIGIN_LABEL = { builtin: 'built-in', installed: 'installed', orphaned: 'orphaned', 'enabled-only': 'settings only', account: 'claude.ai account', cache: 'leftover files', local: 'local', 'skills-cli': 'npx skills', linked: 'linked', 'broken-link': 'broken link', plugin: 'plugin' };
+const ORIGIN_HELP = {
+  builtin: 'Ships inside Claude Code. It can be disabled, never uninstalled.',
+  installed: 'Recorded as installed; `claude plugin uninstall` works (run in its scope).',
+  orphaned: 'Installed for a project folder that no longer exists. The CLI cannot uninstall it (it must run inside that folder), so the dashboard removes the stale record directly.',
+  'enabled-only': 'Switched on in a settings file but never recorded as installed, so `claude plugin uninstall` answers “not found”. Removing deletes the entry from that settings file.',
+  account: 'Synced from your claude.ai account. Declining stops Claude Code loading it on this machine; remove it in claude.ai to remove it everywhere.',
+  cache: 'Cached files nothing refers to. Not loaded by Claude Code; deleting frees disk space.',
+  local: 'A folder in a skills directory.',
+  'skills-cli': 'Installed with the `npx skills` tool: the real copy lives in ~/.agents/skills (shared with other AI agents) and Claude Code has a link to it.',
+  linked: 'A link to a folder elsewhere on disk.',
+  'broken-link': 'A link whose target no longer exists. Safe to remove.',
+  plugin: 'Bundled inside a plugin: manage it through the plugin.',
+};
+const originBadge = (o, title) => h('span', { class: `badge origin-${o}`, title: title || ORIGIN_HELP[o] || '' }, ORIGIN_LABEL[o] || o || '—');
+
 const PAGES = {};
 const NAV = [
   ['overview', 'Overview', 'overview'],
@@ -267,7 +293,7 @@ PAGES.overview = async root => {
       stat('marketplaces', 'Marketplaces', o.marketplaces.total, `${o.marketplaces.available.toLocaleString()} plugins available${o.marketplaces.unhealthy ? ` · ${o.marketplaces.unhealthy} broken` : ''}`, 'store'),
       stat('chats', 'Chats', o.chats.claudeCode + o.chats.claudeAi, `${o.chats.claudeCode} Claude Code · ${o.chats.claudeAi} claude.ai`, 'chat'),
       stat('workspaces', 'Workspaces', o.workspaces.total, `${o.workspaces.missing ? `${o.workspaces.missing} missing on disk · ` : ''}${o.workspaces.orphans} orphaned histories`, 'folder'),
-      stat('security', 'In trash', o.trash, 'Restorable deletions', 'shield')),
+      stat('security/trash', 'In trash', o.trash, 'Restorable deletions', 'shield')),
     h('div', { class: 'grid-2' },
       h('div', { class: 'card card-pad' }, h('h3', {}, 'Recent Claude Code chats'),
         o.recentChats.length ? h('div', { class: 'list' }, o.recentChats.map(c => h('div', { class: 'list-item' }, h('a', { href: '#chats', onclick: () => setTimeout(() => openChat(c), 50) }, c.title), h('span', { class: 'faint small' }, base(c.cwd)), h('span', { class: 'when' }, ago(c.updated))))) : h('div', { class: 'empty' }, 'No sessions yet.')),
@@ -282,10 +308,11 @@ PAGES.plugins = async (root, sub = 'installed') => {
   root.append(pageHead('Plugins', 'Install, update, repair, enable and remove plugins at user, project or local scope.', [
     btn('Export', () => exportDialog({ types: ['plugins'] }), { ic: 'download' }),
     btn('Refresh', async () => { await api('/api/plugins?refresh=1').catch(fail); refresh(); }, { ic: 'refresh' }),
-  ]), tabs([['installed', 'Installed'], ['browse', 'Browse marketplaces']], sub, k => navigate('plugins', k)));
+  ]), tabs([['installed', 'Installed'], ['sources', 'All sources'], ['browse', 'Browse marketplaces']], sub, k => navigate('plugins', k)));
   const body = h('div', {}, loading()); root.append(body);
 
   if (sub === 'browse') return browsePlugins(body);
+  if (sub === 'sources') return pluginSources(body);
 
   const list = await api('/api/plugins');
   let q = '', scopeF = '', stateF = '';
@@ -347,6 +374,89 @@ PAGES.plugins = async (root, sub = 'installed') => {
   }
   draw();
 };
+
+/**
+ * Every plugin Claude Code knows about, from every source, with the right way to remove each one.
+ * This is where "claude plugin uninstall … not found" gets explained and fixed.
+ */
+async function pluginSources(body) {
+  const again = () => navigate('plugins', 'sources', true);
+  const inv = await api('/api/origins/plugins');
+  let originF = state.originFilter || '', q = '', activeF = '';
+  const selected = new Set();
+  const holder = h('div', { class: 'card' });
+  const bar = h('div', { class: 'bulkbar', role: 'region', 'aria-label': 'Bulk actions' });
+  const order = ['builtin', 'installed', 'enabled-only', 'orphaned', 'account', 'cache'];
+  const cards = h('div', { class: 'origin-grid' });
+  const sessions = inv.claudeSessions;
+  const drawCards = () => fill(cards, order.map(o => h('button', { type: 'button', class: `origin-card${originF === o ? ' on' : ''}`, onclick: () => { originF = originF === o ? '' : o; state.originFilter = originF; drawCards(); draw(); } },
+    h('div', { class: 'row' }, originBadge(o), h('span', { class: 'grow' }), h('span', { class: 'n' }, inv.summary[o] || 0)), h('div', { class: 'd' }, ORIGIN_HELP[o]))));
+  fill(body,
+    h('div', { class: 'callout' }, h('b', {}, 'Why some plugins can’t be uninstalled. '), '`claude plugin uninstall` only knows plugins recorded in installed_plugins.json, and for project scope it must run inside the project folder. Plugins switched on only in a settings file, synced from your claude.ai account, or installed for a folder you have since deleted answer “not found” or fail. This view finds them all and removes each one the way that works for its source.'),
+    sessions && sessions.length ? h('div', { class: 'callout warn' }, h('b', {}, `${sessions.length} Claude Code session${sessions.length === 1 ? ' is' : 's are'} running. `), 'Sessions load plugins when they start, and keep ~/.claude.json in memory. Changes apply to new sessions; restart running ones (', sessions.map(x => x.cwd ? x.cwd.split('/').pop() : `pid ${x.pid}`).join(', '), ') afterwards. If a change to account plugins does not stick, close Claude Code and apply it again.') : null,
+    cards,
+    h('div', { class: 'toolbar' }, h('input', { class: 'input', placeholder: 'Filter plugins…', oninput: e => { q = e.target.value.toLowerCase(); draw(); } }),
+      h('select', { class: 'input', onchange: e => { activeF = e.target.value; draw(); } }, h('option', { value: '' }, 'Loaded & not loaded'), h('option', { value: 'on' }, 'Loaded by Claude Code'), h('option', { value: 'off' }, 'Not loaded')),
+      h('span', { class: 'muted small right' }, `${inv.rows.length} entries · account marketplaces: ${inv.accountMarketplaces.join(', ') || 'none'}`)),
+    bar, holder);
+
+  async function remove(row) {
+    const purge = h('input', { type: 'checkbox', checked: row.origin === 'account' });
+    const msg = {
+      installed: `Runs claude plugin uninstall ${row.id} --scope ${row.scope}${row.projectPath ? ` in ${row.projectPath}` : ''}.`,
+      orphaned: `Removes the stale ${row.scope} install record for ${row.projectPath} from installed_plugins.json and moves the cached files to the trash.`,
+      'enabled-only': `Deletes "${row.id}" from enabledPlugins in ${row.settingsFile}. A backup of the file is kept.`,
+      account: `Adds ${row.id} to declinedPlugins in ~/.claude.json so Claude Code stops loading it on this machine. It stays in your claude.ai account (remove it there to remove it everywhere).`,
+      cache: `Moves ${row.cacheDir || row.installPath} to the trash.`,
+    }[row.origin];
+    const c = await confirmDanger({ title: `${row.origin === 'account' ? 'Decline' : 'Remove'} ${row.name}?`, message: msg, expect: row.id, cta: row.origin === 'account' ? 'Decline' : 'Remove',
+      extra: row.origin === 'account' ? h('label', { class: 'row small' }, purge, 'Also move its cached files to the trash') : null });
+    if (c == null) return;
+    try {
+      const out = await post('/api/origins/plugins/remove', { key: row.key, confirm: c, purgeCache: purge.checked });
+      if (out.job) trackJob(out.job, again); else { toast({ 'record-removed': 'Stale record removed', 'settings-entry-removed': 'Removed from settings', declined: 'Declined on this machine', 'cache-trashed': 'Moved to trash' }[out.mode] || 'Done'); again(); }
+    } catch (e) { fail(e); }
+  }
+  async function toggle(row, enabled) {
+    try { const out = await post('/api/origins/plugins/toggle', { key: row.key, enabled }); if (out.job) trackJob(out.job, again); else { toast(enabled ? 'Enabled' : 'Disabled'); again(); } } catch (e) { fail(e); }
+  }
+  async function bulkRemove() {
+    const rows = inv.rows.filter(r => selected.has(r.key));
+    const n = rows.length;
+    const purge = h('input', { type: 'checkbox' });
+    const c = await confirmDanger({ title: `Remove ${n} plugin entr${n === 1 ? 'y' : 'ies'}?`, message: 'Each is removed the way its source requires (uninstall, remove record, remove settings entry, decline, or trash cached files).', expect: `remove ${n} plugins`, cta: `Remove ${n}`,
+      extra: [h('div', { class: 'bulk-preview' }, rows.map(r => h('div', { class: 'row small' }, originBadge(r.origin), h('b', {}, r.id), r.projectPath ? h('span', { class: 'faint' }, r.projectPath) : null))), h('label', { class: 'row small' }, purge, 'For account plugins, also move cached files to the trash')] });
+    if (c == null) return;
+    try {
+      const res = await post('/api/origins/plugins/remove-bulk', { keys: rows.map(r => r.key), confirm: c, purgeCache: purge.checked });
+      const bad = res.filter(x => x.error);
+      toast(bad.length ? `${res.length - bad.length} done, ${bad.length} failed: ${bad.map(x => `${x.id}: ${x.error}`).join('; ')}` : `${res.length} removed`, !!bad.length);
+      selected.clear(); again();
+    } catch (e) { fail(e); }
+  }
+  function draw() {
+    const rows = inv.rows.filter(r => (!originF || r.origin === originF) && (!q || r.id.toLowerCase().includes(q) || (r.description || '').toLowerCase().includes(q)) && (!activeF || (activeF === 'on') === !!r.active));
+    const removable = rows.filter(r => r.removable);
+    const nSel = removable.filter(r => selected.has(r.key)).length;
+    const all = h('input', { type: 'checkbox', class: 'rowcheck', 'aria-label': 'Select all shown removable entries', checked: removable.length > 0 && nSel === removable.length, onchange: e => { for (const r of removable) e.target.checked ? selected.add(r.key) : selected.delete(r.key); draw(); } });
+    all.indeterminate = nSel > 0 && nSel < removable.length;
+    fill(holder, table([
+      { label: all, cls: 'check-cell', render: r => r.removable ? h('input', { type: 'checkbox', class: 'rowcheck', 'aria-label': `Select ${r.id}`, checked: selected.has(r.key), onchange: e => { e.target.checked ? selected.add(r.key) : selected.delete(r.key); draw(); } }) : null },
+      { label: 'Plugin', render: r => titled(r.name, r.description || r.marketplace) },
+      { label: 'Source', render: r => [originBadge(r.origin), r.declined ? [' ', h('span', { class: 'badge', title: 'In declinedPlugins (~/.claude.json)' }, 'declined')] : null] },
+      { label: 'Where', render: r => h('span', { class: 'small' }, r.origin === 'account' ? `claude.ai · ${r.marketplace}` : r.origin === 'cache' ? r.marketplace : [scopeBadge(r.scope || 'user', r.projectPath), r.settingsFile ? h('div', { class: 'cell-sub mono' }, r.settingsFile.replace(/^\/home\/[^/]+/, '~')) : null]) },
+      { label: 'Loaded', render: r => r.active ? h('span', { class: 'badge ok' }, 'yes') : h('span', { class: 'faint' }, 'no') },
+      { label: '', cls: 'actions-cell', render: r => [
+        ['builtin', 'installed', 'enabled-only'].includes(r.origin) ? btn(r.enabled ? 'Disable' : 'Enable', () => toggle(r, !r.enabled), { cls: 'sm', role: 'operator' }) : null,
+        r.origin === 'account' && r.declined ? btn('Allow again', () => toggle(r, true), { cls: 'sm', role: 'operator', title: 'Remove from declinedPlugins' }) : null, ' ',
+        r.removable && !(r.origin === 'account' && r.declined) ? btn({ installed: 'Uninstall', orphaned: 'Remove record', 'enabled-only': 'Remove', account: 'Decline', cache: 'Delete files' }[r.origin], () => remove(r), { cls: 'sm danger', role: 'admin' }) : null,
+        r.origin === 'builtin' ? h('span', { class: 'small faint' }, 'cannot be uninstalled') : null] },
+    ], rows, { empty: 'Nothing matches.', rowClass: r => selected.has(r.key) ? 'selected' : '' }));
+    bar.classList.toggle('on', selected.size > 0);
+    fill(bar, selected.size ? [h('b', {}, `${selected.size} selected`), h('span', { class: 'grow' }), btn(`Remove ${selected.size}…`, bulkRemove, { cls: 'sm danger', role: 'admin' }), btn('Clear', () => { selected.clear(); draw(); }, { cls: 'sm ghost' })] : []);
+  }
+  drawCards(); draw();
+}
 
 async function pluginAction(kind, p, refresh) {
   const args = { id: p.id, scope: p.scope, projectPath: p.projectPath };
@@ -477,7 +587,7 @@ function addMarketplace() {
 /* ---------- Skills ---------- */
 PAGES.skills = async root => {
   const refresh = () => navigate('skills', null, true);
-  root.append(pageHead('Skills', 'Your own skills (user & project scope) plus read-only skills bundled in plugins.', [
+  root.append(pageHead('Skills', 'Your own skills (user & project scope), skills installed with npx skills, skills synced from your claude.ai account, and read-only skills bundled in plugins.', [
     btn('Export', () => exportDialog({ types: ['skills'] }), { ic: 'download' }),
     btn('Install from source', () => installSkillDialog(refresh), { role: 'operator', ic: 'download' }),
     btn('New skill', () => newSkillDialog(refresh), { role: 'operator', cls: 'primary', ic: 'plus' }),
@@ -489,24 +599,24 @@ PAGES.skills = async root => {
   const count = h('span', { class: 'muted small right' });
   fill(body, h('div', { class: 'toolbar' },
     h('input', { class: 'input', placeholder: 'Search skills…', oninput: e => { q = e.target.value.toLowerCase(); draw(); } }),
-    h('select', { class: 'input', onchange: e => { scopeF = e.target.value; draw(); } }, [['mine', 'User + project'], ['user', 'User'], ['project', 'Project'], ['plugin', 'From plugins'], ['all', 'Everything']].map(([v, l]) => h('option', { value: v }, l))),
+    h('select', { class: 'input', onchange: e => { scopeF = e.target.value; draw(); } }, [['mine', 'User + project'], ['user', 'User'], ['project', 'Project'], ['account', 'From claude.ai account'], ['plugin', 'From plugins'], ['all', 'Everything']].map(([v, l]) => h('option', { value: v }, l))),
     h('label', { class: 'row small' }, h('input', { type: 'checkbox', onchange: e => { onlyProblems = e.target.checked; draw(); } }), 'Needs repair'), count), holder);
   function draw() {
-    const rows = all.filter(s => (scopeF === 'all' || (scopeF === 'mine' ? s.scope !== 'plugin' : s.scope === scopeF)) && (!q || s.name.includes(q) || s.description.toLowerCase().includes(q) || (s.plugin || '').includes(q)) && (!onlyProblems || s.problems.length));
+    const rows = all.filter(s => (scopeF === 'all' || (scopeF === 'mine' ? ['user', 'project'].includes(s.scope) : s.scope === scopeF)) && (!q || s.name.includes(q) || s.description.toLowerCase().includes(q) || (s.plugin || '').includes(q)) && (!onlyProblems || s.problems.length));
     count.textContent = `${rows.length} skills`;
     fill(holder, table([
       { label: 'Skill', render: s => titled(s.name, s.description) },
-      { label: 'Scope', render: s => s.scope === 'plugin' ? h('span', { class: 'badge', title: s.plugin }, `plugin · ${s.plugin.split('@')[0]}`) : scopeBadge(s.scope, s.projectPath) },
+      { label: 'Scope', render: s => s.scope === 'plugin' ? h('span', { class: 'badge', title: s.plugin }, `plugin · ${s.plugin.split('@')[0]}`) : s.scope === 'account' ? h('span', { class: 'badge origin-account' }, 'account') : scopeBadge(s.scope, s.projectPath) },
       { label: 'Health', render: s => s.problems.length ? h('span', { class: 'badge warn', title: s.problems.join('\n') }, `${s.problems.length} issue${s.problems.length > 1 ? 's' : ''}`) : h('span', { class: 'badge ok' }, 'ok') },
-      { label: 'Source', render: s => s.isGit ? h('span', { class: 'badge info' }, 'git') : s.source ? h('span', { class: 'badge info', title: s.source.source }, 'tracked') : h('span', { class: 'faint' }, 'local') },
-      { label: 'Enabled', render: s => gated('operator', h('input', { type: 'checkbox', class: 'switch', checked: s.enabled, 'aria-label': `Enable ${s.key}`, onchange: async e => { try { await post('/api/skills/toggle', { key: s.key, enabled: e.target.checked }); s.enabled = e.target.checked; toast(`${s.key} ${s.enabled ? 'enabled' : 'disabled'} — applies to new sessions`); } catch (err) { fail(err); e.target.checked = !e.target.checked; } } })) },
+      { label: 'Source', render: s => s.isGit ? h('span', { class: 'badge info' }, 'git') : s.source ? h('span', { class: 'badge info', title: s.source.source }, 'tracked') : originBadge(s.origin, s.lock ? `npx skills · ${s.lock.source}` : undefined) },
+      { label: 'Enabled', render: s => s.scope === 'account' ? h('span', { class: 'small faint', title: 'Turn account skills on or off in claude.ai' }, 'managed in claude.ai') : gated('operator', h('input', { type: 'checkbox', class: 'switch', checked: s.enabled, 'aria-label': `Enable ${s.key}`, onchange: async e => { try { await post('/api/skills/toggle', { key: s.key, enabled: e.target.checked }); s.enabled = e.target.checked; toast(`${s.key} ${s.enabled ? 'enabled' : 'disabled'} — applies to new sessions`); } catch (err) { fail(err); e.target.checked = !e.target.checked; } } })) },
     ], rows, { onRow: s => openSkill(s, refresh), empty: onlyProblems ? 'No skills need repair.' : 'No skills match.' }));
   }
   draw();
 };
 
 async function openSkill(s, refresh) {
-  const qs = s.scope === 'plugin' ? `scope=plugin&path=${encodeURIComponent(s.path)}` : `scope=${s.scope}&name=${encodeURIComponent(s.name)}&projectPath=${encodeURIComponent(s.projectPath || '')}`;
+  const qs = s.scope === 'plugin' || s.scope === 'account' ? `scope=${s.scope}&path=${encodeURIComponent(s.path)}` : `scope=${s.scope}&name=${encodeURIComponent(s.name)}&projectPath=${encodeURIComponent(s.projectPath || '')}`;
   const d = drawer({ title: s.name, sub: s.path, body: loading() });
   const ref = { scope: s.scope, projectPath: s.projectPath, name: s.name };
   try {
@@ -516,7 +626,9 @@ async function openSkill(s, refresh) {
     const riskBox = h('div');
     fill(d.querySelector('.drawer-body'), 
       x.problems.length ? h('div', { class: 'callout warn' }, h('b', {}, 'Problems: '), x.problems.join(' · '), x.readOnly ? '' : ' — Repair can fix these.') : null,
-      x.readOnly ? h('div', { class: 'callout' }, `Bundled with plugin ${s.plugin}. Manage it from the Plugins page; you can still disable it here.`) : null,
+      x.scope === 'account' ? h('div', { class: 'callout' }, 'Synced from your claude.ai account. Claude Code downloads it again on every sync, so it cannot be removed here: turn it off or remove it in claude.ai (Settings → Capabilities).') :
+        x.readOnly ? h('div', { class: 'callout' }, `Bundled with plugin ${s.plugin}. Manage it from the Plugins page; you can still disable it here.`) : null,
+      s.origin && !x.readOnly ? h('div', { class: `callout ${s.origin === 'broken-link' ? 'bad' : ''}` }, originBadge(s.origin), ' ', ORIGIN_HELP[s.origin], s.linkTarget ? [' Target: ', h('code', { class: 'small' }, s.linkTarget)] : null, s.lock ? [' Source: ', h('code', { class: 'small' }, s.lock.source)] : null) : null,
       h('dl', { class: 'kv' },
         h('dt', {}, 'Scope'), h('dd', {}, x.scope === 'plugin' ? s.plugin : scopeBadge(x.scope, x.projectPath)),
         x.version ? [h('dt', {}, 'Version'), h('dd', {}, x.version)] : null,
@@ -531,15 +643,22 @@ async function openSkill(s, refresh) {
       x.readOnly ? null : btn('Save', async () => { try { await post('/api/skills/save', { ...ref, content: editor.value }); toast('Saved (previous version kept as SKILL.md.bak)'); refresh(); } catch (e) { fail(e); } }, { role: 'operator', cls: 'primary' }),
       btn('Security scan', async () => { fill(riskBox, loading()); try { fill(riskBox, ...riskSection(await post('/api/skills/scan', s.scope === 'plugin' ? { scope: 'plugin', path: s.path } : ref)).flat()); } catch (e) { fail(e); } }, { ic: 'shield' }),
       x.readOnly ? null : btn('Repair', async () => { try { const r = await post('/api/skills/repair', ref); toast(r.fixes.join(' · ')); closeOverlays(); refresh(); } catch (e) { fail(e); } }, { role: 'operator', ic: 'wrench' }),
-      x.readOnly ? null : btn('Update', async () => { try { const r = await post('/api/skills/update', ref); toast(r.mode === 'git' ? (r.output.trim() || 'Up to date') : 'Reinstalled from source'); refresh(); } catch (e) { fail(e); } }, { role: 'operator', ic: 'refresh', title: 'git pull, or reinstall from recorded source' }),
+      x.readOnly ? null : btn('Update', async () => { try { const r = await post('/api/skills/update', ref); toast(r.mode === 'git' ? (r.output.trim() || 'Up to date') : 'Reinstalled from source'); refresh(); } catch (e) { fail(e); refresh(); } }, { role: 'operator', ic: 'refresh', title: 'git pull, or reinstall from recorded source' }),
       h('span', { class: 'grow' }),
-      x.readOnly ? null : btn('Delete', async () => {
-        const c = await confirmDanger({ title: `Delete skill ${s.name}?`, message: 'The folder moves to the dashboard trash; you can restore it from Security → Trash.', expect: s.name });
-        if (c == null) return;
-        try { await post('/api/skills/delete', { ...ref, confirm: c }); toast('Moved to trash'); closeOverlays(); refresh(); } catch (e) { fail(e); }
-      }, { role: 'admin', cls: 'danger', ic: 'trash' }));
+      x.readOnly ? null : btn('Delete', () => deleteSkill(s, ref, refresh), { role: 'admin', cls: 'danger', ic: 'trash' }));
     d.append(foot);
   } catch (e) { fill(d.querySelector('.drawer-body'), h('div', { class: 'callout bad' }, e.message)); }
+}
+
+/** Delete a user/project skill; for `npx skills` links, optionally the shared copy too. */
+async function deleteSkill(s, ref, refresh) {
+  const everywhere = h('input', { type: 'checkbox' });
+  const cli = s.origin === 'skills-cli';
+  const c = await confirmDanger({ title: `Delete skill ${s.name}?`,
+    message: cli ? 'This skill was installed with `npx skills`. By default only Claude Code’s link is removed; the shared copy in ~/.agents/skills stays for other AI agents.' : 'The folder moves to the dashboard trash; you can restore it from Security → Trash.',
+    expect: s.name, extra: cli ? h('label', { class: 'row small' }, everywhere, 'Also remove the shared copy in ~/.agents/skills and its lock entry (all agents)') : null });
+  if (c == null) return;
+  try { await post('/api/skills/delete', { ...ref, confirm: c, everywhere: everywhere.checked }); toast('Moved to trash'); closeOverlays(); refresh(); } catch (e) { fail(e); }
 }
 
 async function scopePicker() {
@@ -860,6 +979,8 @@ async function securityPosture(body) {
   const goFindings = q => { state.findingsFilter = q; navigate('security', 'findings'); };
   fill(body,
     h('div', { class: 'toolbar' }, h('span', { class: 'small muted' }, `${p.total} items · ${a.files.toLocaleString()} files scanned · ${ago(p.scannedAt)}`), h('span', { class: 'grow' }),
+      btn('Contain critical & high…', () => containDialog(p.items), { ic: 'shield', cls: 'sm danger', role: 'admin' }),
+      btn('Deep report (PDF)', deepReportDialog, { ic: 'download', cls: 'sm primary' }),
       btn('Rescan everything', async () => { fill(body, loading()); await api('/api/security/posture?refresh=1').catch(fail); securityPosture(body); }, { ic: 'refresh', cls: 'sm' })),
     h('div', { class: 'stats' },
       kpi('Critical', a.levels.critical, 'score ≥ 80', 'lvl-critical'), kpi('High', a.levels.high, 'score 50–79', 'lvl-high'),
@@ -890,6 +1011,22 @@ async function securityPosture(body) {
         a.remoteMcp.length ? h('div', { class: 'list small' }, a.remoteMcp.slice(0, 14).map(x => h('div', { class: 'list-item clickable', onclick: () => openRiskItem(x.id) }, h('span', { class: `dot ${x.tls ? 'ok' : 'bad'}`, title: x.tls ? 'TLS' : 'no TLS' }), h('b', {}, x.server), h('span', { class: 'mono muted grow ellipsis' }, x.url), h('span', { class: 'faint' }, x.plugin.split('@')[0])))) : h('div', { class: 'empty' }, 'No remote MCP servers.'))));
 }
 
+/** Deep security report: posture, every item ranked, a detailed section per item and the scoring method, as one PDF. */
+function deepReportDialog() {
+  const detail = h('select', { class: 'input' }, h('option', { value: 'risky' }, 'Medium, high and critical items'), h('option', { value: 'all' }, 'Every item'));
+  const files = h('input', { type: 'checkbox' });
+  const fresh = h('input', { type: 'checkbox' });
+  modal({ title: 'Deep security report (PDF)', body: [
+    h('p', {}, 'One PDF with an executive summary, fleet posture (STRIDE, OWASP LLM Top 10, MITRE ATLAS, hooks, remote MCP endpoints), every item ranked by risk, a full report per item (score breakdown, findings with file:line evidence, threat model, framework mappings) and the scoring method.'),
+    field('Detailed sections for', detail),
+    h('label', { class: 'list-item check-row' }, files, h('span', { class: 'grow' }, h('b', {}, 'Include file inventories'), h('div', { class: 'small muted' }, 'Lists every file of each detailed item. Makes the report much longer.'))),
+    h('label', { class: 'list-item check-row' }, fresh, h('span', { class: 'grow' }, h('b', {}, 'Rescan first'), h('div', { class: 'small muted' }, 'Otherwise scans from the last 10 minutes are reused.')))],
+  actions: [h('button', { class: 'btn', type: 'button', onclick: () => closeOverlays('modal') }, 'Cancel'), h('button', { class: 'btn primary', type: 'button', onclick: () => {
+    download(`/api/security/fleet-report?detail=${detail.value}&files=${files.checked ? 1 : 0}${fresh.checked ? '&refresh=1' : ''}`);
+    toast('Preparing the report: the download starts when it is ready'); closeOverlays('modal');
+  } }, 'Download PDF')] });
+}
+
 /* ---------- Findings table ---------- */
 async function securityFindings(body) {
   fill(body, h('div', { class: 'card' }, h('div', { class: 'loading' }, h('span', { class: 'spinner' }), ' Scanning…')));
@@ -910,12 +1047,12 @@ async function securityFindings(body) {
     count), holder);
   function draw() {
     const rows = p.items.filter(r => (!f.q || r.name.toLowerCase().includes(f.q)) && (!f.level || r.level === f.level) && (!f.kind || r.kind === f.kind) &&
-      (!f.review || r.review.status === f.review) && (!f.rule || r.top.includes(ruleOpts.find(([id]) => id === f.rule)?.[1]) || false) &&
+      (!f.review || r.review.status === f.review) && (!f.rule || (r.rules || []).includes(f.rule)) &&
       (!f.owaspLlm || r.owaspLlm.includes(f.owaspLlm)) && (!f.atlas || r.atlas.includes(f.atlas)));
     count.textContent = `${rows.length} of ${p.total}`;
     fill(holder, table([
       { label: 'Item', cls: 'item-cell', render: r => titled(r.name, r.top.join(' · ') || 'No notable findings') },
-      { label: 'Kind', render: r => [h('span', { class: 'badge' }, r.kind), ' ', scopeBadge(r.scope, r.projectPath)] },
+      { label: 'Kind', render: r => [h('span', { class: 'badge' }, r.kind), ' ', r.scope === 'account' ? h('span', { class: 'badge origin-account' }, 'account') : scopeBadge(r.scope, r.projectPath), r.origin && !['installed', 'local'].includes(r.origin) ? [' ', originBadge(r.origin)] : null, r.active === false ? [' ', h('span', { class: 'badge', title: 'Claude Code does not load it' }, 'not loaded')] : null] },
       { label: 'Score', num: true, render: r => h('b', {}, r.score) },
       { label: 'Risk', render: r => riskBadge(r.level) },
       { label: 'Threats', render: r => r.threatsHigh ? h('span', { class: 'badge bad' }, `${r.threatsHigh} high`) : h('span', { class: 'faint' }, '—') },
@@ -934,10 +1071,10 @@ async function openRiskItem(id, onChange) {
   const { item, report: r } = data;
   let review = data.review;
   d.querySelector('.drawer-head h2').textContent = item.name;
-  d.querySelector('.drawer-head .sub').textContent = `${item.kind} · ${item.scope}${item.marketplace ? ` · ${item.marketplace}` : ''} · ${r.path}`;
+  d.querySelector('.drawer-head .sub').textContent = `${item.kind} · ${item.scope}${item.marketplace ? ` · ${item.marketplace}` : ''}${item.origin ? ` · ${ORIGIN_LABEL[item.origin] || item.origin}` : ''}${item.active === false ? ' · not loaded' : ''} · ${r.path}`;
   const body = d.querySelector('.drawer-body');
   let tab = 'summary';
-  const T = [['summary', 'Summary'], ['score', 'How the score works'], ['findings', `Findings (${r.rules.length})`], ['threats', `Threat model (${r.threats.filter(t => t.applicable).length})`], ['frameworks', 'Frameworks'], ['files', `Files (${r.files})`], ['review', 'Review']];
+  const T = [['summary', 'Summary'], ['respond', 'Respond'], ['score', 'How the score works'], ['findings', `Findings (${r.rules.length})`], ['threats', `Threat model (${r.threats.filter(t => t.applicable).length})`], ['frameworks', 'Frameworks'], ['files', `Files (${r.files})`], ['review', 'Review']];
   const tabBar = h('div');
   const pane = h('div');
   const show = k => { tab = k; fill(tabBar, tabs(T, tab, show)); fill(pane, VIEWS[k]()); body.scrollTop = 0; };
@@ -970,6 +1107,8 @@ async function openRiskItem(id, onChange) {
         h('dt', {}, 'Scanned'), h('dd', {}, `${new Date(r.scannedAt).toLocaleString()} · method v${r.methodVersion}`),
         h('dt', {}, 'Review'), h('dd', {}, reviewBadge(review), review.by ? h('span', { class: 'small muted' }, ` by ${review.by} ${ago(review.at)}`) : null)),
     ],
+
+    respond: () => { const box = h('div', {}, loading()); respondPanel(box, id, () => { onChange?.(); }); return box; },
 
     score: () => [
       h('div', { class: 'callout' }, h('b', {}, 'Method. '), 'Score = capability points (what the package can do) + finding points. Each finding type counts once, by its strongest occurrence: rule weight × context multiplier. A pattern quoted inside a string or comment in code is multiplied by ', h('b', {}, r.mentionMultiplier), ' because security tools often quote the patterns they detect. The same discount applies to Markdown lines that describe attacks (detection lists, examples introduced by “e.g.”, “flag”, “malicious”…). Any critical behaviour in executable code sets a floor of “high”.'),
@@ -1080,11 +1219,11 @@ async function openRiskItem(id, onChange) {
         h('div', { class: 'row' },
           btn('Save review', async () => { try { review = await post('/api/security/review', { id, status: status.value, note: note.value }); toast('Review saved'); onChange?.(); show('review'); } catch (e) { fail(e); } }, { role: 'operator', cls: 'primary' }),
           review.by ? h('span', { class: 'small muted' }, `Last: ${REVIEW_LABEL[review.status]} by ${review.by} ${ago(review.at)} at score ${review.score}`) : null),
-        h('div', { class: 'section-title' }, 'Respond'),
+        h('div', { class: 'section-title' }, 'Respond & export'),
         h('div', { class: 'row' },
-          item.kind === 'plugin' && item.enabled ? btn('Disable this plugin', async () => { try { trackJob(await post('/api/plugins/disable', { id: item.name, scope: item.scope, projectPath: item.projectPath })); } catch (e) { fail(e); } }, { role: 'operator', cls: 'danger' }) : null,
-          item.kind === 'skill' ? btn(item.enabled === false ? 'Enable this skill' : 'Disable this skill', async () => { try { await post('/api/skills/toggle', { key: item.key, enabled: item.enabled === false }); item.enabled = item.enabled === false; toast('Saved: applies to new sessions'); show('review'); } catch (e) { fail(e); } }, { role: 'operator', cls: item.enabled === false ? '' : 'danger' }) : null,
-          btn('Download report (Markdown)', () => download(`/api/security/report?id=${id}`), { ic: 'download' }),
+          btn('Contain, remove or remediate…', () => show('respond'), { cls: 'primary', ic: 'shield' }),
+          btn('Download report (PDF)', () => download(`/api/security/report?id=${id}&format=pdf`), { ic: 'download' }),
+          btn('Markdown', () => download(`/api/security/report?id=${id}`)),
           btn('JSON', () => download(`/api/security/report?id=${id}&format=json`))),
       ];
     },
@@ -1092,16 +1231,111 @@ async function openRiskItem(id, onChange) {
   fill(body, tabBar, pane);
   show('summary');
   d.append(h('div', { class: 'drawer-foot' },
+    btn('Respond', () => show('respond'), { ic: 'shield', cls: 'primary' }),
     btn('Rescan', async () => { closeOverlays(); await api(`/api/security/item?id=${id}&refresh=1`).catch(fail); openRiskItem(id, onChange); }, { ic: 'refresh' }),
-    btn('Download report', () => download(`/api/security/report?id=${id}`), { ic: 'download' }),
+    btn('Download PDF', () => download(`/api/security/report?id=${id}&format=pdf`), { ic: 'download' }),
+    btn('Markdown', () => download(`/api/security/report?id=${id}`)),
     h('span', { class: 'grow' }), reviewBadge(review)));
+}
+
+/* ---------- Respond: contain, remove, fix, harden (XDR) ---------- */
+const XDR_GROUPS = [['contain', 'Contain', 'Stop it running without deleting anything.'], ['remove', 'Remove', 'Take it off this machine, the way its source requires.'], ['fix', 'Fix the files', 'Change the item’s own files (only for skills you own).'], ['harden', 'Harden Claude Code (all projects)', 'Machine-wide settings that blunt this finding for every plugin and skill.'], ['manual', 'Needs a person', 'What cannot be fixed automatically, with where to look.']];
+async function respondPanel(box, id, onDone) {
+  let p;
+  try { p = await api(`/api/xdr/plan?id=${id}`); } catch (e) { return fill(box, h('div', { class: 'callout bad' }, e.message)); }
+  const picked = new Set();
+  const mark = h('input', { type: 'checkbox', checked: true });
+  const go = h('button', { class: 'btn primary', type: 'button', disabled: true }, 'Apply selected');
+  const results = h('div');
+  const actRow = a => {
+    const cb = a.manual ? h('span', { class: `badge ${SEV_CLS[a.severity] || ''}` }, a.severity) : h('input', { type: 'checkbox', class: 'rowcheck', disabled: !a.applicable || !can(a.role), 'aria-label': a.title, onchange: e => { e.target.checked ? picked.add(a.id) : picked.delete(a.id); go.disabled = !picked.size; } });
+    return h('div', { class: `xdr-act${a.manual ? ' manual' : ''}${!a.manual && !a.applicable ? ' na' : ''}` }, cb,
+      h('div', {}, h('div', { class: 't' }, a.title, a.mentionsOnly ? h('span', { class: 'badge', title: 'Only in docs, tests or quoted text' }, ' likely false positive') : null),
+        a.detail ? h('div', { class: 'd' }, a.detail) : null, a.where ? h('div', { class: 'd' }, 'Look at ', h('code', {}, a.where)) : null,
+        !a.manual && !a.applicable ? h('div', { class: 'd' }, h('b', {}, 'Not available: '), a.reason) : null),
+      a.manual ? null : h('span', { class: `badge ${a.role === 'admin' ? 'accent' : 'info'}`, title: `Requires ${a.role}` }, a.role));
+  };
+  go.onclick = async () => {
+    const acts = p.actions.filter(a => picked.has(a.id));
+    const need = acts.find(a => a.confirm);
+    let confirmText;
+    if (need) { confirmText = await confirmDanger({ title: `Apply ${acts.length} action${acts.length === 1 ? '' : 's'} to ${p.item.name}?`, message: acts.map(a => a.title).join(' · '), expect: need.confirm, cta: 'Apply' }); if (confirmText == null) return; }
+    go.disabled = true;
+    try {
+      const out = await post('/api/xdr/apply', { id, actions: [...picked], confirm: confirmText, markMitigated: mark.checked });
+      for (const r of out.results) if (r.job) trackJob({ id: r.job.id, title: r.job.title, status: r.job.status });
+      fill(results, h('div', { class: 'card card-pad result-list' }, h('h3', {}, 'Result'),
+        h('div', { class: 'list' }, out.results.map(r => h('div', { class: 'list-item' }, h('span', { class: `dot ${r.ok ? 'ok' : 'bad'}` }), h('span', { class: 'grow' }, h('b', {}, r.title), h('div', { class: 'small muted' }, r.ok ? r.summary : r.error))))),
+        out.removed ? h('p', { class: 'small' }, 'The item was removed. ', h('span', { class: 'muted' }, 'Undo it from Security → Responses.')) :
+          out.scoreAfter != null ? h('p', { class: 'small' }, `Score ${out.scoreBefore} → `, h('b', {}, out.scoreAfter), ` (${out.levelAfter}). Harden and contain actions do not change the package itself, so its score may stay the same.`) : null,
+        h('div', { class: 'row' }, btn('Undo this response', async () => { try { await post('/api/xdr/undo', { rid: out.rid }); toast('Undone'); onDone?.(); respondPanel(box, id, onDone); } catch (e) { fail(e); } }, { cls: 'sm', role: 'admin' }))));
+      onDone?.();
+      if (out.removed) toast('Removed');
+    } catch (e) { fail(e); go.disabled = false; }
+  };
+  fill(box,
+    h('div', { class: 'callout' }, h('b', {}, 'Where it comes from: '), p.origin?.label || '—', p.origin?.how ? h('div', { class: 'small muted' }, p.origin.how) : null),
+    XDR_GROUPS.map(([g, title, desc]) => { const list = p.actions.filter(a => a.group === g); return list.length ? h('div', { class: 'xdr-group' }, h('h3', {}, title), h('div', { class: 'small muted' }, desc), list.map(actRow)) : null; }),
+    h('div', { class: 'xdr-bar' }, go, h('label', { class: 'row small' }, mark, 'Mark the review “mitigated” after fixes'), h('span', { class: 'grow' }), h('span', { class: 'small muted' }, 'Everything is backed up or moved to the trash, and recorded with an undo.')),
+    results,
+    p.history.length ? [h('div', { class: 'section-title' }, 'Previous responses'), h('div', { class: 'list small' }, p.history.map(x => h('div', { class: 'list-item' }, h('span', { class: 'grow' }, h('b', {}, x.results.map(r => r.title).join(', ')), h('div', { class: 'muted' }, `${x.by} · ${ago(x.at)}${x.undoneAt ? ` · undone ${ago(x.undoneAt)}` : ''}`)))))] : null);
+}
+
+/** Bulk containment from the posture page: disable every critical/high item at once. */
+async function containDialog(items) {
+  const risky = items.filter(i => ['critical', 'high'].includes(i.level) && i.active !== false);
+  if (!risky.length) return toast('No enabled critical or high item to contain');
+  const c = await confirmDanger({ title: `Contain ${risky.length} critical/high item${risky.length === 1 ? '' : 's'}?`, message: 'Disables each one (skills via skillOverrides, plugins via the CLI or settings, account plugins by declining them on this machine). Nothing is deleted; every change is recorded with an undo.', expect: `contain ${risky.length} items`, cta: 'Contain',
+    extra: h('div', { class: 'bulk-preview' }, risky.map(i => h('div', { class: 'row small' }, riskBadge(i.level), h('b', {}, i.name), originBadge(i.origin)))) });
+  if (c == null) return;
+  try {
+    const res = await post('/api/xdr/contain', { ids: risky.map(i => i.id), confirm: c });
+    const ok = res.filter(x => x.ok).length, skipped = res.filter(x => x.skipped).length, bad = res.filter(x => x.error || x.ok === false).length;
+    toast(`${ok} contained${skipped ? `, ${skipped} skipped` : ''}${bad ? `, ${bad} failed` : ''}`, !!bad);
+    navigate('security', 'responses');
+  } catch (e) { fail(e); }
+}
+
+async function ssoSettings(body) {
+  const again = () => navigate('security', 'sso', true);
+  const c = await api('/api/security/sso');
+  const provider = h('select', { class: 'input' }, Object.entries(c.presets).map(([k, v]) => h('option', { value: k, selected: c.provider === k }, v.label)));
+  const issuer = h('input', { class: 'input mono', value: c.issuer, placeholder: 'https://accounts.google.com' });
+  const label = h('input', { class: 'input', value: c.label, placeholder: 'Sign in with CPGT SSO' });
+  const clientId = h('input', { class: 'input mono', value: c.clientId, autocomplete: 'off' });
+  const secret = h('input', { class: 'input mono', type: 'password', autocomplete: 'new-password', placeholder: c.hasSecret ? '•••••• stored (leave blank to keep)' : 'optional for public clients (PKCE)' });
+  const redirect = h('input', { class: 'input mono', value: c.redirectUri || `${location.origin}/api/auth/sso/callback` });
+  const domains = h('input', { class: 'input', value: c.allowedDomains.join(', '), placeholder: 'clearpointgt.in' });
+  const auto = h('select', { class: 'input' }, [['', 'Off: only accounts on the access list'], ['viewer', 'Add new users from allowed domains as viewer'], ['operator', 'Add new users from allowed domains as operator']].map(([v, l]) => h('option', { value: v, selected: c.autoProvisionRole === v }, l)));
+  const enabled = h('input', { type: 'checkbox', class: 'switch', checked: c.enabled, 'aria-label': 'Enable SSO' });
+  const requireSso = h('input', { type: 'checkbox', class: 'switch', checked: c.requireSso, 'aria-label': 'Require SSO' });
+  provider.onchange = () => { const pr = c.presets[provider.value]; if (pr.issuer && (!issuer.value || Object.values(c.presets).some(x => x.issuer === issuer.value))) issuer.value = pr.issuer; };
+  const out = h('div');
+  const payload = () => ({ provider: provider.value, issuer: issuer.value.trim(), label: label.value.trim(), clientId: clientId.value.trim(), clientSecret: secret.value, redirectUri: redirect.value.trim(), allowedDomains: domains.value, autoProvisionRole: auto.value, enabled: enabled.checked, requireSso: requireSso.checked });
+  fill(body,
+    h('div', { class: 'card card-pad' }, h('h3', {}, 'Single sign-on (OpenID Connect)'),
+      h('p', { class: 'small muted' }, 'Let people sign in with your company identity provider (Google Workspace, Microsoft Entra ID, Okta, Auth0, Keycloak…). The dashboard uses the authorization-code flow with PKCE and verifies the ID token’s signature, issuer, audience, expiry and nonce. Signed-in users still need to be on the access list (Accounts & roles), unless you auto-add users from your domains.'),
+      h('ol', { class: 'small' }, h('li', {}, 'In your identity provider, create a Web/OIDC application.'), h('li', {}, 'Add this redirect URI: ', h('code', {}, redirect.value)), h('li', {}, 'Copy its client ID (and secret, if it has one) here, set the issuer, Save, then Test.'))),
+    h('div', { class: 'card card-pad' },
+      h('div', { class: 'grid-2' }, field('Provider', provider), field('Button label', label, 'Shown on the sign-in page.')),
+      field('Issuer URL', issuer, 'Google: https://accounts.google.com · Microsoft: https://login.microsoftonline.com/<tenant-id>/v2.0 · Okta: https://<domain>.okta.com'),
+      h('div', { class: 'grid-2' }, field('Client ID', clientId), field('Client secret', secret)),
+      field('Redirect URI', redirect, 'Must match the one registered with the provider exactly.'),
+      h('div', { class: 'grid-2' }, field('Allowed email domains', domains, 'Comma-separated. Empty = any domain (access list still applies).'), field('New users', auto)),
+      h('div', { class: 'list' },
+        h('div', { class: 'list-item' }, h('span', { class: 'grow' }, h('b', {}, 'Enable single sign-on'), h('div', { class: 'small muted' }, 'Shows the SSO button on the sign-in page.')), enabled),
+        h('div', { class: 'list-item' }, h('span', { class: 'grow' }, h('b', {}, 'Require single sign-on'), h('div', { class: 'small muted' }, 'Hides and refuses “Sign in with Claude”. Make sure SSO works first (sign in with it once).')), requireSso)),
+      h('div', { class: 'row' },
+        btn('Save', async () => { try { await post('/api/security/sso', payload()); toast('SSO settings saved'); again(); } catch (e) { fail(e); } }, { cls: 'primary', role: 'admin' }),
+        btn('Test connection', async () => { fill(out, loading()); try { const t = await post('/api/security/sso/test'); fill(out, h('div', { class: 'callout' }, h('b', {}, 'Provider reachable. '), `Issuer ${t.issuer} · ${t.keys} signing key(s) · PKCE ${t.pkce ? 'supported' : 'not advertised'} · redirect ${t.redirectUri}`)); } catch (e) { fill(out, h('div', { class: 'callout bad' }, e.message)); } }, { role: 'admin' })),
+      out));
 }
 
 /* ---------- Security ---------- */
 PAGES.security = async (root, sub = 'posture') => {
   if (sub === 'risk') sub = 'findings';
-  const items = [['posture', 'Posture'], ['findings', 'Findings'], ['audit', 'Audit log'], ['trash', 'Trash'], ['policy', 'Policy']];
-  if (can('admin')) items.splice(2, 0, ['users', 'Accounts & roles']);
+  const items = [['posture', 'Posture'], ['findings', 'Findings'], ['responses', 'Responses'], ['audit', 'Audit log'], ['trash', 'Trash'], ['policy', 'Policy']];
+  if (can('admin')) items.splice(3, 0, ['users', 'Accounts & roles'], ['sso', 'Single sign-on']);
   root.append(pageHead('Security', 'Who can do what, what’s risky, what happened, and what can be restored.'), tabs(items, sub, k => navigate('security', k)));
   const body = h('div', {}, loading()); root.append(body);
   const again = () => navigate('security', sub, true);
@@ -1111,7 +1345,7 @@ PAGES.security = async (root, sub = 'posture') => {
 
     fill(body,
       h('div', { class: 'card card-pad' }, h('h3', {}, 'Who can sign in'),
-        h('p', { class: 'small muted' }, 'Access is Claude-only: people sign in with the Claude account Claude Code uses on this machine. Add their Claude account email here and pick a role.'),
+        h('p', { class: 'small muted' }, 'People sign in with the Claude account Claude Code uses on this machine, or with single sign-on if it is set up. Add their email here and pick a role; the same list applies to both.'),
         h('dl', { class: 'kv' }, h('dt', {}, h('span', { class: 'badge' }, 'viewer')), h('dd', {}, 'Browse everything, export chats, run security scans.'),
           h('dt', {}, h('span', { class: 'badge info' }, 'operator')), h('dd', {}, 'Also install, update, enable/disable, repair, create and edit; import chats; restore from trash.'),
           h('dt', {}, h('span', { class: 'badge accent' }, 'admin')), h('dd', {}, 'Also uninstall, delete, remove marketplaces, forget workspaces, change trust, purge trash, manage accounts and policy.'))),
@@ -1124,7 +1358,7 @@ PAGES.security = async (root, sub = 'posture') => {
       h('div', { class: 'card' }, table([
         { label: 'Claude account', render: u => [h('div', { class: 'cell-title' }, u.email, u.email === state.me.user ? h('span', { class: 'faint' }, ' (you)') : ''), h('div', { class: 'cell-sub' }, `Added ${ago(u.addedAt)}${u.addedBy ? ` by ${u.addedBy}` : ''}`)] },
         { label: 'Role', render: u => h('select', { class: 'input', disabled: u.email === state.me.user, 'aria-label': `Role for ${u.email}`, onchange: async e => { try { await post('/api/security/users/update', { email: u.email, role: e.target.value }); toast('Role updated'); } catch (err) { fail(err); again(); } } }, ['viewer', 'operator', 'admin'].map(x => h('option', { value: x, selected: x === u.role }, x))) },
-        { label: 'Last sign-in', render: u => h('span', { class: 'muted nowrap' }, u.lastSignIn ? ago(u.lastSignIn) : 'never') },
+        { label: 'Last sign-in', render: u => h('span', { class: 'muted nowrap' }, u.lastSignIn ? `${ago(u.lastSignIn)}${u.lastMethod === 'sso' ? ' · SSO' : ''}` : 'never') },
         { label: '', cls: 'actions-cell', render: u => u.email === state.me.user ? null : btn('Remove', async () => { const c = await confirmDanger({ title: `Remove ${u.email}?`, message: 'They are signed out immediately and can no longer sign in.', expect: u.email, cta: 'Remove' }); if (c == null) return; try { await post('/api/security/users/delete', { email: u.email, confirm: c }); again(); } catch (e) { fail(e); } }, { cls: 'sm danger', role: 'admin' }) },
       ], users)));
   }
@@ -1138,7 +1372,21 @@ PAGES.security = async (root, sub = 'posture') => {
       row('blockHighRiskInstalls', 'Block high-risk skill installs', 'Skills whose scan rates “high” or “critical” are refused unless an admin overrides.'),
       row('allowProjectFolderCreate', 'Allow creating workspace folders', 'Operators can create new project folders under your home directory.'),
       row('restrictToOrg', 'Restrict to my Claude organization', 'Only Claude accounts in the same organization as an admin can sign in.'))),
-      h('div', { class: 'callout' }, 'Always on: sign-in is Claude-only and re-checked every minute; the server listens on 127.0.0.1 only; every write needs a signed-in session plus a CSRF header; deletes go to trash; config files are backed up to ~/.claude-manager/backups before every change.'));
+      h('div', { class: 'callout' }, 'Always on: sign-in is with Claude (re-checked every minute) or your SSO provider (Security → Single sign-on); the server listens on 127.0.0.1 only; every write needs a signed-in session plus a CSRF header; deletes go to trash; config files are backed up to ~/.claude-manager/backups before every change.'));
+  }
+
+  if (sub === 'sso') await ssoSettings(body);
+
+  if (sub === 'responses') {
+    const hist = await api('/api/xdr/history');
+    fill(body, h('div', { class: 'callout' }, 'Every contain, remove, fix and harden action, who ran it and what changed. Undo reverses a whole response (restores files and settings, re-enables, un-declines). A CLI uninstall cannot be undone automatically: reinstall the plugin instead.'),
+      h('div', { class: 'card' }, table([
+        { label: 'When', render: x => h('span', { class: 'nowrap', title: x.at }, ago(x.at)) },
+        { label: 'Item', render: x => titled(x.item.name, x.item.kind) },
+        { label: 'Actions', render: x => h('div', { class: 'small' }, x.results.map(r => h('div', {}, h('span', { class: `dot ${r.ok ? 'ok' : 'bad'}` }), ' ', h('b', {}, r.title), ': ', r.ok ? r.summary : r.error))) },
+        { label: 'By', render: x => h('span', { class: 'small' }, x.by) },
+        { label: '', cls: 'actions-cell', render: x => x.undoneAt ? h('span', { class: 'badge' }, `undone ${ago(x.undoneAt)}`) : btn('Undo', async () => { try { const u = await post('/api/xdr/undo', { rid: x.rid }); const bad = u.undo.filter(z => !z.ok); toast(bad.length ? `Partly undone: ${bad.map(z => z.error).join('; ')}` : 'Undone', !!bad.length); again(); } catch (e) { fail(e); } }, { cls: 'sm', role: 'admin' }) },
+      ], hist, { empty: 'No responses yet. Open an item in Findings and use Respond.' })));
   }
 
   if (sub === 'posture') await securityPosture(body);
@@ -1202,13 +1450,20 @@ async function renderLogin() {
   clearInterval(loginPoll);
   const status = h('div', { class: 'signin-status' }, loading());
   const err = h('div', { class: 'callout bad hidden', role: 'alert' });
+  const ssoBox = h('div', { class: 'signin-status' });
   const card = h('div', { class: 'card signin' },
-    h('div', { class: 'signin-brand' }, h('img', { src: '/favicon.svg', width: '40', height: '40', alt: '' })),
+    h('div', { class: 'signin-cpgt' }, extLink(CPGT.url, ...cpgtLogo(168)), h('div', { class: 'signin-brand' }, h('img', { src: '/favicon.svg', width: '34', height: '34', alt: '' }))),
     h('h1', {}, 'Claude Code Manager'),
     h('p', { class: 'muted' }, 'Manage plugins, skills, marketplaces, chats and workspaces from one place.'),
-    err, status,
-    h('p', { class: 'signin-fine' }, 'Single sign-on with your Claude account. The dashboard reads which Claude account Claude Code is signed in to on this machine. It never sees your password or tokens.'));
+    err, ssoBox, status,
+    h('p', { class: 'signin-fine' }, 'Sign in with your Claude account (the dashboard reads which Claude account Claude Code is signed in to on this machine) or with your organization’s single sign-on. It never sees your password.'),
+    h('p', { class: 'tm-note' }, `A ${CPGT.name} (${CPGT.short}) product · `, extLink(CPGT.url, 'clearpointgt.in'), h('br'), CPGT.tm));
   fill($('#app'), h('div', { class: 'login' }, card));
+  const ssoErr = new URLSearchParams(location.search).get('sso_error');
+  if (ssoErr) { err.textContent = ssoErr; err.classList.remove('hidden'); history.replaceState(null, '', location.pathname + location.hash); }
+  const sso = await api('/api/auth/sso/status').catch(() => ({ enabled: false }));
+  if (sso.enabled) fill(ssoBox, h('a', { class: 'btn primary sso-btn', href: '/api/auth/sso/start' }, icon('shield'), sso.label || 'Sign in with SSO'), sso.requireSso ? null : h('div', { class: 'or-sep' }, 'or'));
+  if (sso.requireSso) { fill(status); return; }
 
   const draw = async () => {
     let st;
@@ -1250,10 +1505,12 @@ function render() {
       h('div', { class: 'brand' }, h('img', { src: '/favicon.svg', alt: '' }), h('div', {}, 'Claude Code', h('small', {}, 'Manager'))),
       nav,
       h('div', { class: 'side-foot' },
-        h('div', { class: 'me' }, h('div', { class: 'avatar sm', 'aria-hidden': 'true' }, state.me.user[0].toUpperCase()), h('div', { class: 'grow me-text' }, h('div', { class: 'me-email', title: state.me.user }, state.me.user), h('div', { class: 'me-sub' }, h('span', { class: `badge ${roleCls}` }, state.me.role), h('span', { class: 'small muted' }, state.me.plan ? `Claude ${state.me.plan}` : 'Claude')))),
+        h('div', { class: 'me' }, h('div', { class: 'avatar sm', 'aria-hidden': 'true' }, state.me.user[0].toUpperCase()), h('div', { class: 'grow me-text' }, h('div', { class: 'me-email', title: state.me.user }, state.me.user), h('div', { class: 'me-sub' }, h('span', { class: `badge ${roleCls}` }, state.me.role), h('span', { class: 'small muted' }, state.me.method === 'sso' ? `SSO · ${state.me.provider || ''}` : state.me.plan ? `Claude ${state.me.plan}` : 'Claude')))),
         h('div', { class: 'row' },
+          h('button', { class: 'btn sm ghost', onclick: () => { download('/api/design-system'); toast('Downloading design system v1.0 (HTML)'); }, title: 'Download the design system v1.0 as one HTML file' }, icon('download'), 'Design system'),
           h('button', { class: 'btn sm ghost', onclick: () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'), 'aria-label': 'Toggle theme' }, icon('sun'), 'Theme'),
-          h('button', { class: 'btn sm ghost', onclick: async () => { await post('/api/logout').catch(() => {}); state.me = null; render(); } }, icon('out'), 'Sign out')))),
+          h('button', { class: 'btn sm ghost', onclick: async () => { await post('/api/logout').catch(() => {}); state.me = null; render(); } }, icon('out'), 'Sign out')),
+        h('a', { class: 'cpgt-foot', href: CPGT.url, target: '_blank', rel: 'noopener noreferrer', title: CPGT.tm }, h('img', { src: '/brand/cpgt-mark.png', alt: '' }), h('span', {}, h('b', {}, CPGT.name), 'clearpointgt.in')))),
     h('main', { class: 'main' })));
   renderPage();
   renderJobs();

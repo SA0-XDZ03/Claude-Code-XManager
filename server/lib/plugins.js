@@ -154,6 +154,7 @@ const uninstallMany = (session, { items, keepData }) => bulk(session, { verb: 'u
 const setEnabledMany = (session, { items, enabled }) => bulk(session, { verb: enabled ? 'enable' : 'disable', items });
 
 function validate(session, { installPath }) {
+  if (typeof installPath !== 'string' || !path.isAbsolute(installPath)) throw httpError(400, 'installPath must be an absolute path');
   return jobs.start({ title: `Validate ${path.basename(installPath)}`, args: ['plugin', 'validate', installPath], session, action: 'plugin.validate', target: installPath });
 }
 
@@ -184,7 +185,8 @@ async function listMarketplaces() {
 }
 function sourceString(m) { return m.repo || m.url || m.path; }
 function checkSource(src) {
-  if (typeof src !== 'string' || !src.trim() || src.length > 500 || /[\s;&|`$<>]/.test(src)) throw httpError(400, 'Source must be owner/repo, a git/https URL, or a path');
+  // A leading "-" would be read by the CLI as an option, not a source.
+  if (typeof src !== 'string' || !src.trim() || src.length > 500 || /[\s;&|`$<>]/.test(src) || src.trim().startsWith('-')) throw httpError(400, 'Source must be owner/repo, a git/https URL, or a path');
   return src.trim();
 }
 function checkMkt(name) { if (!/^[A-Za-z0-9._-]+$/.test(name || '')) throw httpError(400, 'Invalid marketplace name'); return name; }

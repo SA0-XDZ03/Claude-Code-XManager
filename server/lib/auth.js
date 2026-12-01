@@ -80,6 +80,7 @@ async function publicStatus() {
 }
 
 async function loginWithClaude() {
+  if ((await require('./sso').status()).requireSso) throw httpError(403, 'This dashboard requires single sign-on. Use the SSO button.');
   const s = await claudeStatus(true);
   if (!s.loggedIn) throw Object.assign(httpError(401, 'Claude Code is not signed in on this machine. Run `claude auth login`, then try again.'), { needsClaudeLogin: true });
   let acct = config.accounts.find(a => a.email === s.email);
@@ -96,10 +97,29 @@ async function loginWithClaude() {
   if (!acct.orgId && s.orgId) { acct.orgId = s.orgId; await save(); }
   acct.lastSignIn = new Date().toISOString(); await save();
   const sid = crypto.randomBytes(32).toString('base64url');
-  const sess = { user: acct.email, role: acct.role, orgId: s.orgId, orgName: s.orgName, plan: s.plan, expires: Date.now() + SESSION_MS, checkedAt: Date.now() };
+  const sess = { user: acct.email, role: acct.role, orgId: s.orgId, orgName: s.orgName, plan: s.plan, method: 'claude', expires: Date.now() + SESSION_MS, checkedAt: Date.now() };
   sessions.set(sid, sess);
   return { sid, ...sess };
 }
+/**
+ * Sign in with an identity verified by single sign-on (OIDC). Same access list and roles as Sign in with Claude.
+ * Unknown emails are refused unless the SSO settings auto-provision a role for allowed domains.
+ * The first account ever (empty access list) becomes the admin, as with Claude sign-in.
+ */
+async function loginWithIdentity(id) {
+  let acct = config.accounts.find(a => a.email === id.email);
+  if (!acct && config.accounts.length === 0) acct = { email: id.email, role: 'admin', addedAt: new Date().toISOString(), addedBy: 'first sign-in (SSO)' };
+  else if (!acct && id.autoProvisionRole) acct = { email: id.email, role: id.autoProvisionRole, addedAt: new Date().toISOString(), addedBy: `SSO auto-provisioning (${id.provider})` };
+  if (!acct) throw httpError(403, `${id.email} is not on the access list. Ask an admin to add it.`);
+  if (!config.accounts.includes(acct)) config.accounts.push(acct);
+  acct.lastSignIn = new Date().toISOString(); acct.lastMethod = 'sso';
+  await save();
+  const sid = crypto.randomBytes(32).toString('base64url');
+  const sess = { user: acct.email, role: acct.role, name: id.name, orgName: id.orgName, plan: null, method: 'sso', provider: id.provider, expires: Date.now() + SESSION_MS, checkedAt: Date.now() };
+  sessions.set(sid, sess);
+  return { sid, ...sess };
+}
+
 function logout(sid) { sessions.delete(sid); }
 
 async function sessionFromReq(req) {
@@ -109,7 +129,8 @@ async function sessionFromReq(req) {
   if (!s || s.expires < Date.now()) { sessions.delete(m[1]); return null; }
   const acct = config.accounts.find(a => a.email === s.user);
   if (!acct) { sessions.delete(m[1]); return null; }
-  if (Date.now() - s.checkedAt > RECHECK_MS) {
+  // Claude sign-ins follow the local Claude Code login; SSO sessions are independent of it.
+  if (s.method !== 'sso' && Date.now() - s.checkedAt > RECHECK_MS) {
     const st = await claudeStatus();
     if (!st.loggedIn || st.email !== s.user) { sessions.delete(m[1]); return null; }
     s.checkedAt = Date.now();
@@ -125,7 +146,7 @@ function require_(session, role) {
 
 /* ---------- allowlist management ---------- */
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
-function listUsers() { return config.accounts.map(({ email, role, addedAt, addedBy, lastSignIn }) => ({ email, role, addedAt, addedBy, lastSignIn })); }
+function listUsers() { return config.accounts.map(({ email, role, addedAt, addedBy, lastSignIn, lastMethod }) => ({ email, role, addedAt, addedBy, lastSignIn, lastMethod })); }
 async function createUser(email, role, by) {
   email = String(email || '').trim().toLowerCase();
   if (!EMAIL.test(email)) throw httpError(400, 'Enter the email address of a Claude account');
@@ -168,4 +189,4 @@ async function setPolicy(patch) {
   return config.policy;
 }
 
-module.exports = { ROLES, loadConfig, claudeStatus, publicStatus, loginWithClaude, logout, sessionFromReq, require: require_, listUsers, createUser, updateUser, deleteUser, resetAccess, getPolicy, setPolicy };
+module.exports = { ROLES, loadConfig, claudeStatus, publicStatus, loginWithClaude, loginWithIdentity, logout, sessionFromReq, require: require_, listUsers, createUser, updateUser, deleteUser, resetAccess, getPolicy, setPolicy };

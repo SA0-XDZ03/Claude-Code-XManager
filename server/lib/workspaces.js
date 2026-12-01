@@ -2,7 +2,7 @@
 const fsp = require('fs').promises;
 const path = require('path');
 const P = require('./paths');
-const { readJson, writeJson, exists, moveToTrash, within, httpError, dirSize } = require('./fsutil');
+const { readJson, writeJson, exists, moveToTrash, within, safeName, httpError, dirSize } = require('./fsutil');
 
 const slugOf = p => p.replace(/[^A-Za-z0-9]/g, '-');
 
@@ -111,7 +111,8 @@ async function remove({ path: p, slug, mode = 'forget' }) {
     if (cj.projects?.[p]) { delete cj.projects[p]; await writeJson(P.CLAUDE_JSON, cj); }
   }
   if (mode === 'history' || mode === 'both') {
-    const dir = within(P.PROJECTS_DIR, path.join(P.PROJECTS_DIR, slug));
+    // safeName rejects "", "." and ".." — any of those would resolve to the whole projects folder (every chat history).
+    const dir = within(P.PROJECTS_DIR, path.join(P.PROJECTS_DIR, safeName(slug)));
     if (await exists(dir)) trash.push(await moveToTrash(dir, 'workspace-history', slug));
   }
   return { trash };

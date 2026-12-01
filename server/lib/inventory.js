@@ -10,10 +10,11 @@ const plugins = require('./plugins');
 const skills = require('./skills');
 const security = require('./security');
 const { createZip } = require('./zip');
+const reports = require('./reports');
 const { readJson, exists, parseFrontmatter, httpError } = require('./fsutil');
 
 const TYPES = ['plugins', 'skills', 'marketplaces', 'catalog'];
-const FORMATS = ['json', 'md', 'csv', 'zip'];
+const FORMATS = ['json', 'md', 'csv', 'zip', 'xlsx', 'pdf'];
 
 /* ---------------- readers ---------------- */
 async function mdFiles(dir, recursive = false, base = dir) {
@@ -289,14 +290,17 @@ async function exportInventory({ types, format = 'json', skillFiles = false, ids
   if (skillFiles) format = 'zip';
   if (format === 'json') return { body: JSON.stringify(inv, null, 2), type: 'application/json', filename: `claude-inventory-${stamp}.json` };
   if (format === 'md') return { body: toMarkdown(inv), type: 'text/markdown; charset=utf-8', filename: `claude-inventory-${stamp}.md` };
+  if (format === 'xlsx') return { body: reports.inventoryXlsx(inv), type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename: `claude-inventory-${stamp}.xlsx` };
+  if (format === 'pdf') return { body: reports.inventoryPdf(inv), type: 'application/pdf', filename: `claude-inventory-${stamp}.pdf` };
   if (format === 'csv' && present.length === 1) return { body: CSV[present[0]](inv[present[0]]), type: 'text/csv; charset=utf-8', filename: `claude-${present[0]}-${stamp}.csv` };
   const entries = [
     { name: 'inventory.json', data: JSON.stringify(inv, null, 2) },
     { name: 'inventory.md', data: toMarkdown(inv) },
+    { name: 'inventory.xlsx', data: reports.inventoryXlsx(inv) },
     ...present.map(t => ({ name: `csv/${t}.csv`, data: CSV[t](inv[t]) })),
   ];
   if (skillFiles) entries.push(...await skillFileEntries(inv));
-  entries.push({ name: 'README.txt', data: `Claude Code inventory, generated ${inv.generatedAt}.\n\ninventory.json  everything, machine-readable\ninventory.md    human-readable report\ncsv/            one spreadsheet per type (opens in Excel, Numbers, Sheets)\n${skillFiles ? 'skills/         SKILL.md of every exported skill: skills/<user|project/<project>|plugin/<plugin>>/<skill>/SKILL.md\n' : ''}` });
+  entries.push({ name: 'README.txt', data: `Claude Code inventory, generated ${inv.generatedAt}.\n\ninventory.json  everything, machine-readable\ninventory.md    human-readable report\ninventory.xlsx  Excel workbook, one sheet per type\ncsv/            one spreadsheet per type (opens in Excel, Numbers, Sheets)\n${skillFiles ? 'skills/         SKILL.md of every exported skill: skills/<user|project/<project>|plugin/<plugin>>/<skill>/SKILL.md\n' : ''}` });
   return { body: createZip(entries), type: 'application/zip', filename: `claude-inventory-${stamp}.zip`, files: entries.length };
 }
 

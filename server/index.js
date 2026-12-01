@@ -16,6 +16,11 @@ const workspaces = require('./lib/workspaces');
 const security = require('./lib/security');
 const secops = require('./lib/secops');
 const inventory = require('./lib/inventory');
+const reports = require('./lib/reports');
+const designSystem = require('./lib/designsystem');
+const origins = require('./lib/origins');
+const remediate = require('./lib/remediate');
+const sso = require('./lib/sso');
 const fsu = require('./lib/fsutil');
 const { httpError } = fsu;
 
@@ -26,7 +31,7 @@ const PUBLIC = path.join(__dirname, '..', 'public');
 /* ---------------- helpers ---------------- */
 function send(res, status, body, headers = {}) {
   const isBuf = Buffer.isBuffer(body) || typeof body === 'string';
-  res.writeHead(status, { 'Content-Type': isBuf ? 'text/plain; charset=utf-8' : 'application/json', 'Cache-Control': 'no-store', ...headers });
+  res.writeHead(status, { 'Content-Type': isBuf ? 'text/plain; charset=utf-8' : 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
   res.end(isBuf ? body : JSON.stringify(body));
 }
 async function readBody(req, limit) {
@@ -46,8 +51,9 @@ const routes = [];
 const r = (method, pattern, role, handler) => routes.push({ method, re: new RegExp(`^${pattern}$`), role, handler });
 
 // Session
-r('GET', '/api/me', null, async ({ session }) => session ? { user: session.user, role: session.role, orgName: session.orgName, plan: session.plan, policy: auth.getPolicy() } : { user: null });
+r('GET', '/api/me', null, async ({ session }) => session ? { user: session.user, role: session.role, orgName: session.orgName, plan: session.plan, method: session.method, provider: session.provider, policy: auth.getPolicy() } : { user: null });
 r('GET', '/api/auth/claude/status', null, async () => auth.publicStatus());
+r('GET', '/api/auth/sso/status', null, async () => sso.status());
 
 // Overview
 r('GET', '/api/overview', 'viewer', async () => {
@@ -82,6 +88,46 @@ r('POST', '/api/plugins/uninstall-bulk', 'admin', async ({ body, session }) => {
 });
 r('POST', '/api/plugins/toggle-bulk', 'operator', async ({ body, session }) => plugins.setEnabledMany(session, { items: body.items, enabled: !!body.enabled }));
 
+// Where every plugin comes from (built-in, installed, orphaned, settings-only, claude.ai account, leftover cache)
+r('GET', '/api/origins/plugins', 'viewer', async () => origins.pluginInventory());
+r('POST', '/api/origins/plugins/remove', 'admin', async ({ body, session }) => {
+  const { row } = await origins.findPlugin(body.key);
+  confirm(body, row.id);
+  const out = await origins.removePlugin(session, row, { purgeCache: !!body.purgeCache });
+  await audit.log(session, `plugin.remove.${row.origin}`, row.id, 'ok', `${row.scope || ''} ${row.projectPath || row.settingsFile || ''} → ${out.mode}`.trim());
+  return { mode: out.mode, job: out.job, trashId: out.trashId, undo: out.undo };
+});
+r('POST', '/api/origins/plugins/toggle', 'operator', async ({ body, session }) => {
+  const { row } = await origins.findPlugin(body.key);
+  const out = await origins.disablePlugin(session, row, !!body.enabled);
+  await audit.log(session, body.enabled ? 'plugin.enable' : 'plugin.disable', row.id, 'ok', `${row.origin} → ${out.mode}`);
+  return { mode: out.mode, job: out.job };
+});
+r('POST', '/api/origins/plugins/remove-bulk', 'admin', async ({ body, session }) => {
+  const keys = Array.isArray(body.keys) ? body.keys.slice(0, 500) : [];
+  confirm(body, `remove ${keys.length} plugins`);
+  const inv = await origins.pluginInventory();
+  const out = [];
+  for (const key of keys) {
+    const row = inv.rows.find(x => x.key === key);
+    if (!row) { out.push({ key, error: 'not found' }); continue; }
+    try { const res = await origins.removePlugin(session, row, { purgeCache: !!body.purgeCache }); out.push({ id: row.id, mode: res.mode, jobId: res.job?.id }); await audit.log(session, `plugin.remove.${row.origin}`, row.id, 'ok', res.mode); }
+    catch (e) { out.push({ id: row.id, error: e.message }); await audit.log(session, `plugin.remove.${row.origin}`, row.id, 'failed', e.message); }
+  }
+  return out;
+});
+
+// Response & remediation (XDR)
+r('GET', '/api/xdr/plan', 'viewer', async ({ query }) => remediate.plan(query.get('id')));
+r('POST', '/api/xdr/apply', 'operator', async ({ body, session }) => remediate.apply(session, body));
+r('POST', '/api/xdr/contain', 'admin', async ({ body, session }) => {
+  const ids = Array.isArray(body.ids) ? body.ids.filter(x => /^[a-f0-9]{12}$/.test(x)) : [];
+  confirm(body, `contain ${ids.length} items`);
+  return remediate.containMany(session, ids);
+});
+r('GET', '/api/xdr/history', 'viewer', async () => remediate.history());
+r('POST', '/api/xdr/undo', 'admin', async ({ body, session }) => remediate.undo(session, body.rid));
+
 // Marketplaces
 r('GET', '/api/marketplaces', 'viewer', async () => plugins.listMarketplaces());
 r('POST', '/api/marketplaces/add', 'operator', async ({ body, session }) => plugins.addMarketplace(session, body));
@@ -91,10 +137,11 @@ r('POST', '/api/marketplaces/remove', 'admin', async ({ body, session }) => { co
 
 // Skills
 r('GET', '/api/skills', 'viewer', async () => skills.list());
-r('GET', '/api/skills/one', 'viewer', async ({ query }) => query.get('scope') === 'plugin' ? skills.getPluginSkill(query.get('path')) : skills.get({ scope: query.get('scope'), projectPath: query.get('projectPath'), name: query.get('name') }));
+r('GET', '/api/skills/one', 'viewer', async ({ query }) => query.get('scope') === 'plugin' ? skills.getPluginSkill(query.get('path')) : query.get('scope') === 'account' ? skills.getAccountSkill(query.get('path')) : skills.get({ scope: query.get('scope'), projectPath: query.get('projectPath'), name: query.get('name') }));
 r('POST', '/api/skills/scan', 'viewer', async ({ body }) => {
   if (body.scope === 'plugin') { await skills.getPluginSkill(body.path); return security.scan(body.path, { kind: 'skill' }); }
-  return skills.scan(body);
+  // Only scope/projectPath/name reach the scanner: a client-supplied directory would let a viewer read any folder.
+  return skills.scan({ scope: body.scope, projectPath: body.projectPath, name: body.name });
 });
 r('POST', '/api/skills/create', 'operator', async ({ body, session }) => { const s = await skills.create(body); await audit.log(session, 'skill.create', s.path); return s; });
 r('POST', '/api/skills/save', 'operator', async ({ body, session }) => { const s = await skills.save(body); await audit.log(session, 'skill.edit', s.path); return s; });
@@ -102,7 +149,12 @@ r('POST', '/api/skills/toggle', 'operator', async ({ body, session }) => { const
 r('POST', '/api/skills/repair', 'operator', async ({ body, session }) => { const s = await skills.repair(body); await audit.log(session, 'skill.repair', body.name, 'ok', s.fixes.join('; ')); return s; });
 r('POST', '/api/skills/install', 'operator', async ({ body, session }) => { const s = await skills.installFrom(session, body); await audit.log(session, 'skill.install', body.source, 'ok', JSON.stringify(s.map(x => `${x.name}:${x.status}`))); return s; });
 r('POST', '/api/skills/update', 'operator', async ({ body, session }) => { const s = await skills.updateSkill(session, body); await audit.log(session, 'skill.update', body.name); return s; });
-r('POST', '/api/skills/delete', 'admin', async ({ body, session }) => { confirm(body, body.name); const id = await skills.remove(body); await audit.log(session, 'skill.delete', body.name, 'ok', `trash:${id}`); return { trashId: id }; });
+r('POST', '/api/skills/delete', 'admin', async ({ body, session }) => {
+  confirm(body, body.name);
+  const out = await skills.remove(body);
+  await audit.log(session, 'skill.delete', body.name, 'ok', `${out.origin}${body.everywhere ? ' everywhere' : ''} trash:${out.trash.join(',')}`);
+  return { ...out, trashId: out.trash[0] };
+});
 
 // Claude Code chats
 r('GET', '/api/chats', 'viewer', async ({ query }) => chats.list({ project: query.get('project') || '', q: query.get('q') || '' }));
@@ -162,6 +214,13 @@ r('GET', '/api/security/users', 'admin', async () => auth.listUsers());
 r('POST', '/api/security/users', 'admin', async ({ body, session }) => { const u = await auth.createUser(body.email, body.role, session.user); await audit.log(session, 'account.add', u.email, 'ok', u.role); return u; });
 r('POST', '/api/security/users/update', 'admin', async ({ body, session }) => { const u = await auth.updateUser(body.email, body); await audit.log(session, 'account.role', body.email, 'ok', body.role); return u; });
 r('POST', '/api/security/users/delete', 'admin', async ({ body, session }) => { confirm(body, body.email); await auth.deleteUser(body.email, session.user); await audit.log(session, 'account.remove', body.email); return { ok: true }; });
+r('GET', '/api/security/sso', 'admin', async () => sso.publicConfig(await sso.config()));
+r('POST', '/api/security/sso', 'admin', async ({ body, session }) => {
+  const c = await sso.setConfig(body, `http://127.0.0.1:${PORT}/api/auth/sso/callback`);
+  await audit.log(session, 'sso.config', c.issuer || '(none)', 'ok', `enabled=${c.enabled} requireSso=${c.requireSso} autoProvision=${c.autoProvisionRole || 'off'} domains=${c.allowedDomains.join(',')}`);
+  return c;
+});
+r('POST', '/api/security/sso/test', 'admin', async () => sso.test());
 r('GET', '/api/security/policy', 'viewer', async () => auth.getPolicy());
 r('POST', '/api/security/policy', 'admin', async ({ body, session }) => { const p = await auth.setPolicy(body); await audit.log(session, 'policy.update', JSON.stringify(body)); return p; });
 r('GET', '/api/security/audit', 'viewer', async ({ query }) => audit.read(Number(query.get('limit') || 500)));
@@ -175,10 +234,30 @@ r('POST', '/api/export', 'viewer', async ({ body, res, session }) => {
   await audit.log(session, 'inventory.export', types.join(','), 'ok', `${out.filename}${ids ? ` (${ids.length} selected)` : ''}`);
   send(res, 200, out.body, { 'Content-Type': out.type, 'Content-Disposition': `attachment; filename="${out.filename}"` });
 });
-r('GET', '/api/security/report', 'viewer', async ({ query, res }) => {
-  const { item, markdown } = await secops.report(query.get('id'));
-  if (query.get('format') === 'json') { const d = await secops.detail(query.get('id')); return send(res, 200, JSON.stringify(d, null, 2), { 'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename="security-${item.name.replace(/[^\w.-]+/g, '_')}.json"` }); }
-  send(res, 200, markdown, { 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Disposition': `attachment; filename="security-${item.name.replace(/[^\w.-]+/g, '_')}.md"` });
+r('GET', '/api/security/report', 'viewer', async ({ query, res, session }) => {
+  const format = query.get('format') || 'md';
+  if (!['md', 'json', 'pdf'].includes(format)) throw httpError(400, 'format must be md, json or pdf');
+  const d = await secops.detail(query.get('id'));
+  const file = `security-${d.item.name.replace(/[^\w.-]+/g, '_')}.${format}`;
+  await audit.log(session, 'security.report.export', d.item.name, 'ok', format);
+  if (format === 'json') return send(res, 200, JSON.stringify(d, null, 2), { 'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename="${file}"` });
+  if (format === 'pdf') return send(res, 200, reports.itemPdf(d), { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${file}"` });
+  send(res, 200, security.toMarkdown(d.item, d.report), { 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Disposition': `attachment; filename="${file}"` });
+});
+/* Deep security report: whole fleet as one PDF. detail=risky (medium and above) | all; files=1 adds every file inventory. */
+r('GET', '/api/security/fleet-report', 'viewer', async ({ query, res, session }) => {
+  const detail = query.get('detail') === 'all' ? 'all' : 'risky';
+  const files = query.get('files') === '1';
+  const { posture, details } = await secops.fleet({ force: query.get('refresh') === '1' });
+  const pdf = reports.fleetPdf({ posture, details, user: session.user, detail, files });
+  await audit.log(session, 'security.report.deep', `${posture.total} items`, 'ok', `detail=${detail} files=${files} ${pdf.length} bytes`);
+  send(res, 200, pdf, { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="deep-security-report-${new Date().toISOString().slice(0, 10)}.pdf"` });
+});
+/* Design system v1.0 as one self-contained HTML file (tokens, typography, icons, live components, guidance). */
+r('GET', '/api/design-system', 'viewer', async ({ res, session }) => {
+  const out = await designSystem.build();
+  await audit.log(session, 'design-system.export', out.filename);
+  send(res, 200, out.html, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Disposition': `attachment; filename="${out.filename}"` });
 });
 r('POST', '/api/security/review', 'operator', async ({ body, session }) => { const rv = await secops.setReview(session, body); await audit.log(session, `security.review.${body.status}`, body.id, 'ok', body.note); return rv; });
 r('GET', '/api/trash', 'viewer', async () => fsu.listTrash());
@@ -202,11 +281,26 @@ async function serveStatic(req, res, pathname) {
   } catch { send(res, 404, 'Not found'); }
 }
 
+/**
+ * Page shown after the SSO redirect. The session cookie is SameSite=Strict, so it is not sent on the cross-site
+ * redirect from the provider; this same-site page then moves on to the dashboard, where the cookie is sent.
+ */
+function ssoPage(res, error, headers = {}) {
+  const esc = t => String(t).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  const target = error ? `/?sso_error=${encodeURIComponent(error)}` : '/';
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${esc(target)}"><title>Signing in…</title><link rel="stylesheet" href="/app.css"></head><body><div class="login"><div class="card signin"><h1>${error ? 'Sign-in failed' : 'Signed in'}</h1><p class="muted">${error ? esc(error) : 'Opening the dashboard…'}</p><a class="btn primary" href="${esc(target)}">Continue</a></div></div></body></html>`;
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SEC_HEADERS, ...headers });
+  res.end(html);
+}
+
+/** Host header → bare host name, IPv6-aware ("[::1]:4317" → "[::1]", "localhost:4317" → "localhost"). */
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+function hostName(h = '') { const m = /^(\[[^\]]*\]|[^:]*)/.exec(h); return (m ? m[1] : '').toLowerCase(); }
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   // DNS-rebinding guard: only accept our own host names.
-  const host = (req.headers.host || '').split(':')[0];
-  if (!['127.0.0.1', 'localhost', '[::1]'].includes(host) && HOST === '127.0.0.1') return send(res, 421, 'Misdirected request');
+  if (HOST === '127.0.0.1' && !LOCAL_HOSTS.has(hostName(req.headers.host))) return send(res, 421, 'Misdirected request');
   if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url.pathname);
 
   try {
@@ -215,7 +309,10 @@ const server = http.createServer(async (req, res) => {
       // CSRF: require our custom header (not sendable cross-site without CORS) and same-origin Origin if present.
       if (req.headers['x-ccm'] !== '1') throw httpError(403, 'Missing CSRF header');
       const origin = req.headers.origin;
-      if (origin && new URL(origin).host !== req.headers.host) throw httpError(403, 'Cross-origin request blocked');
+      if (origin) {
+        let originHost = null; try { originHost = new URL(origin).host; } catch {} // "null" or malformed → blocked
+        if (originHost !== req.headers.host) throw httpError(403, 'Cross-origin request blocked');
+      }
     }
     if (url.pathname === '/api/auth/claude' && req.method === 'POST') {
       try {
@@ -226,6 +323,23 @@ const server = http.createServer(async (req, res) => {
         await audit.log(null, 'signin.claude', '?', 'denied', e.message);
         if (e.needsClaudeLogin) return send(res, 401, { error: e.message, needsClaudeLogin: true });
         throw e;
+      }
+    }
+    // Single sign-on (OIDC): browser redirects, so these are plain GETs that answer with redirects/HTML.
+    if (url.pathname === '/api/auth/sso/start' && req.method === 'GET') {
+      try { return send(res, 302, '', { Location: await sso.start() }); }
+      catch (e) { return ssoPage(res, e.message); }
+    }
+    if (url.pathname === '/api/auth/sso/callback' && req.method === 'GET') {
+      let id;
+      try {
+        id = await sso.callback(url.searchParams);
+        const s = await auth.loginWithIdentity(id);
+        await audit.log(s, 'signin.sso', s.user, 'ok', id.provider);
+        return ssoPage(res, null, { 'Set-Cookie': `ccm_sid=${s.sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` });
+      } catch (e) {
+        await audit.log(null, 'signin.sso', id?.email || '?', 'denied', e.message);
+        return ssoPage(res, e.message);
       }
     }
     if (url.pathname === '/api/logout' && req.method === 'POST') {
@@ -257,6 +371,7 @@ const server = http.createServer(async (req, res) => {
     process.exit(0);
   }
   const { bootstrap } = await auth.loadConfig();
+  await sso.load();
   await claudeai.startAutoSync();
   plugins.warm();
   server.listen(PORT, HOST, () => {
