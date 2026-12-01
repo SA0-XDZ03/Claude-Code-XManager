@@ -467,4 +467,4 @@ function toMarkdown(item, r) {
   return L.join('\n');
 }
 
-module.exports = { scan, idOf, toMarkdown, RULES, CONTEXTS, LEVELS };
+module.exports = { scan, idOf, toMarkdown, readHooks, readMcp, RULES, CONTEXTS, LEVELS };

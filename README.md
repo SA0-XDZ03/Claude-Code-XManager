@@ -173,6 +173,10 @@ A summary of your setup: plugin, skill, marketplace, chat and workspace counts, 
 | **Repair** | Reinstalls in place and **keeps the plugin's saved data**. Use it when files or the manifest are missing. | operator |
 | **Validate** | `claude plugin validate` on the install folder | operator |
 | **Uninstall** | Optionally keep the plugin's data; requires typed confirmation | admin |
+| **Select many** | A checkbox on every installed plugin, plus *select all shown* in the header (it follows your filters). A bar shows how many are selected, including any hidden by the current filter. | viewer |
+| **Bulk uninstall** | Uninstall every selected plugin in **one ordered background job**: each item is logged as `[3/12] … ok` or `FAILED`, a failure doesn't stop the rest, and you can keep each plugin's data. Requires typing `uninstall N plugins`. | admin |
+| **Bulk enable / disable** | Same, for enabling or disabling the selection | operator |
+| **Export** | All installed plugins, or only the selected ones (see [Export](#-export-inventory)) | viewer |
 
 Every plugin operation runs the real `claude plugin …` command as a **background job**. The job tray (bottom right) shows live output and the exit status.
 
@@ -188,6 +192,19 @@ Every plugin operation runs the real `claude plugin …` command as a **backgrou
 | **Enable / Disable** | Writes `skillOverrides` in `~/.claude/settings.local.json`; plugin skills are included | operator |
 | **Security scan** | On demand, per skill | viewer |
 | **Delete** | Moves the folder to trash | admin |
+
+### 📤 Export inventory
+**Export** on the Plugins, Skills and Marketplaces pages (and **Export selected** in the plugin bulk bar) opens one dialog:
+
+| Include | What you get |
+|---|---|
+| **Installed plugins** | id, name, marketplace, version, scope, project, enabled, description, **category**, keywords, author, **source** (repo / URL + commit), homepage, repository, licence, install path and dates, and every component it ships: **sub-agents** (name, description, model, tools), **commands**, **bundled skills**, **hooks** (event, matcher, command), **MCP servers** (local or remote, target) and LSP servers |
+| **Skills** | User, project and plugin skills: description, scope, plugin / project, enabled, version, licence, allowed tools, source, problems, path |
+| **Marketplaces** | Source, owner, description, plugins available / installed, categories, health, last update |
+| **Catalog** | Every plugin your marketplaces offer, installed or not |
+| **SKILL.md files** | Copies each exported skill's `SKILL.md` into `skills/<user \| project/<name> \| plugin/<plugin>>/<skill>/SKILL.md` |
+
+Formats: **ZIP bundle** (`inventory.json` + `inventory.md` + one CSV per type, plus SKILL.md files), **JSON**, **Markdown** report, or **CSV** (one type → a `.csv`, several → a ZIP of CSVs). CSVs open directly in Excel, Numbers or Google Sheets (UTF-8 with BOM; cells starting with `= + - @` are escaped to block formula injection). Categories come from marketplace manifests or, failing that, Claude Code's own directory cache, so some plugins have none. Every export is recorded in the audit log.
 
 ### 🏪 Marketplaces
 | Action | Details | Role |
@@ -398,6 +415,9 @@ Every endpoint is under `/api`. Writes are `POST` with a JSON body and need the 
 | GET | `/plugins` · `/plugins/available` · `/plugins/detail` | viewer | Installed, catalog, details |
 | POST | `/plugins/install` · `update` · `enable` · `disable` · `repair` · `validate` | operator | Plugin jobs |
 | POST | `/plugins/uninstall` | admin | Uninstall |
+| POST | `/plugins/uninstall-bulk` | admin | `{ items: [{ id, scope, projectPath }], keepData, confirm: "uninstall N plugins" }` → one job |
+| POST | `/plugins/toggle-bulk` | operator | `{ items, enabled }` → one job |
+| POST | `/export` | viewer | `{ types: [plugins, skills, marketplaces, catalog], format: zip\|json\|md\|csv, skillFiles, ids? }` → file download |
 | GET | `/marketplaces` | viewer | List |
 | POST | `/marketplaces/add` · `update` · `repair` | operator | Manage |
 | POST | `/marketplaces/remove` | admin | Remove |
@@ -457,10 +477,11 @@ server/
   lib/security.js     scanner: inventory → context → rules → score → STRIDE threat model
   lib/frameworks.js   MITRE ATLAS / ATT&CK, OWASP, NIST, CWE catalogues and links
   lib/secops.js       fleet posture, per-item reports, reviews
+  lib/inventory.js    inventory export: plugin components, skills, marketplaces → JSON / Markdown / CSV / ZIP
   lib/jobs.js         background CLI jobs
   lib/audit.js        audit log
   lib/fsutil.js       atomic writes, backups, trash, path safety, frontmatter
-  lib/zip.js          minimal zip reader for claude.ai exports
+  lib/zip.js          minimal zip reader (claude.ai exports) and writer (inventory bundles)
 public/
   index.html · app.js · app.css · favicon.svg · fonts/
 ```

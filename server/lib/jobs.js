@@ -6,15 +6,15 @@ const audit = require('./audit');
 const jobs = new Map();
 const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
 
-function start({ title, cmd = CLAUDE_BIN, args, cwd, session, action, target, onDone }) {
+function start({ title, cmd = CLAUDE_BIN, args, cwd, session, action, target, onDone, timeoutMs = 10 * 60 * 1000, display }) {
   const id = crypto.randomBytes(6).toString('hex');
-  const job = { id, title, cmd: [cmd, ...args].join(' '), cwd, status: 'running', output: '', startedAt: Date.now(), endedAt: null, exitCode: null, user: session?.user };
+  const job = { id, title, cmd: display || [cmd, ...args].join(' '), cwd, status: 'running', output: '', startedAt: Date.now(), endedAt: null, exitCode: null, user: session?.user };
   jobs.set(id, job);
   const child = spawn(cmd, args, { cwd: cwd || process.env.HOME, env: { ...process.env, CI: '1', NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
   const append = d => { job.output += d.toString(); if (job.output.length > 200000) job.output = job.output.slice(-200000); };
   child.stdout.on('data', append);
   child.stderr.on('data', append);
-  const timer = setTimeout(() => { append('\n[timed out after 10 minutes]\n'); child.kill('SIGTERM'); }, 10 * 60 * 1000);
+  const timer = setTimeout(() => { append(`\n[timed out after ${Math.round(timeoutMs / 60000)} minutes]\n`); child.kill('SIGTERM'); }, timeoutMs);
   child.on('error', e => append(`\n[failed to start: ${e.message}]\n`));
   child.on('close', async code => {
     clearTimeout(timer);

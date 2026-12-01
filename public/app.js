@@ -129,6 +129,56 @@ function confirmDanger({ title, message, expect, cta = 'Delete', extra }) {
   });
 }
 
+/** POST that returns a file: streams it to a download without leaving the page. */
+async function downloadPost(url, body) {
+  const res = await fetch(url, { method: 'POST', headers: { 'X-CCM': '1', 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(body) });
+  if (!res.ok) { let msg = `HTTP ${res.status}`; try { msg = (await res.json()).error || msg; } catch {} throw new Error(msg); }
+  const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '')?.[1] || 'export';
+  const blobUrl = URL.createObjectURL(await res.blob());
+  const a = h('a', { href: blobUrl, download: name }); document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
+  return name;
+}
+
+/** Export plugins / skills / marketplaces / catalog as ZIP, JSON, Markdown or CSV. */
+function exportDialog({ types = ['plugins', 'skills', 'marketplaces'], ids = null, title = 'Export inventory' } = {}) {
+  const TYPE_INFO = [
+    ['plugins', ids ? `Plugins (${ids.length} selected)` : 'Installed plugins', 'Source, description, category, version, scope, plus every sub-agent, command, bundled skill, hook and MCP/LSP server'],
+    ['skills', 'Skills', 'User, project and plugin skills: description, scope, source, version, allowed tools, problems'],
+    ['marketplaces', 'Marketplaces', 'Source, owner, description, plugin counts, categories'],
+    ['catalog', 'Catalog of all available plugins', 'Every plugin your marketplaces offer, installed or not (thousands of rows)'],
+  ];
+  const boxes = Object.fromEntries(TYPE_INFO.map(([k]) => [k, h('input', { type: 'checkbox', checked: types.includes(k) })]));
+  const fmt = h('select', { class: 'input' },
+    h('option', { value: 'zip' }, 'ZIP bundle: JSON + Markdown + CSV per type'),
+    h('option', { value: 'json' }, 'JSON (everything, machine-readable)'),
+    h('option', { value: 'md' }, 'Markdown report'),
+    h('option', { value: 'csv' }, 'CSV spreadsheet (one type) / ZIP of CSVs (several)'));
+  const withMd = h('input', { type: 'checkbox' });
+  const note = h('div', { class: 'hint' });
+  const sync = () => {
+    fmt.disabled = withMd.checked;
+    note.textContent = withMd.checked ? 'Includes the SKILL.md of every exported skill, so the download is a ZIP: skills/<user | project/<name> | plugin/<plugin>>/<skill>/SKILL.md.' : '';
+  };
+  withMd.addEventListener('change', sync);
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    const chosen = Object.keys(boxes).filter(k => boxes[k].checked);
+    if (!chosen.length) return toast('Pick at least one thing to export', true);
+    go.disabled = true; go.textContent = 'Preparing…';
+    try {
+      const name = await downloadPost('/api/export', { types: chosen, format: fmt.value, skillFiles: withMd.checked, ids });
+      toast(`Downloaded ${name}`); closeOverlays('modal');
+    } catch (e) { fail(e); go.disabled = false; go.textContent = 'Export'; }
+  } }, 'Export');
+  modal({ title, wide: true, body: [
+    h('div', { class: 'section-title' }, 'What to include'),
+    h('div', { class: 'list' }, TYPE_INFO.map(([k, label, desc]) => h('label', { class: 'list-item check-row' }, boxes[k], h('span', { class: 'grow' }, h('b', {}, label), h('div', { class: 'small muted' }, desc))))),
+    h('label', { class: 'list-item check-row' }, withMd, h('span', { class: 'grow' }, h('b', {}, 'Include SKILL.md files'), h('div', { class: 'small muted' }, 'Copies each skill’s SKILL.md into the download. With only plugins selected, their bundled skills are included.'))),
+    field('Format', fmt), note,
+  ], actions: [h('button', { class: 'btn', type: 'button', onclick: () => closeOverlays('modal') }, 'Cancel'), go] });
+  sync();
+}
+
 /* ============ jobs ============ */
 function trackJob(job, onDone) {
   if (!job?.id) return;
@@ -171,11 +221,11 @@ function renderJobs() {
 }
 
 /* ============ shared widgets ============ */
-function table(cols, rows, { onRow, empty = 'Nothing here yet.' } = {}) {
+function table(cols, rows, { onRow, empty = 'Nothing here yet.', rowClass } = {}) {
   if (!rows.length) return h('div', { class: 'empty' }, h('strong', {}, empty));
   return h('div', { class: 'table-wrap' }, h('table', { class: 't' },
-    h('thead', {}, h('tr', {}, cols.map(c => h('th', { class: c.num ? 'num' : '' }, c.label)))),
-    h('tbody', {}, rows.map(r => h('tr', { class: onRow ? 'click' : '', onclick: onRow ? e => { if (!e.target.closest('button,input,a,select')) onRow(r); } : null },
+    h('thead', {}, h('tr', {}, cols.map(c => h('th', { class: c.num ? 'num' : c.cls === 'check-cell' ? 'check-cell' : '' }, c.label)))),
+    h('tbody', {}, rows.map(r => h('tr', { class: `${onRow ? 'click' : ''} ${rowClass ? rowClass(r) : ''}`.trim(), onclick: onRow ? e => { if (!e.target.closest('button,input,a,select')) onRow(r); } : null },
       cols.map(c => h('td', { class: c.num ? 'num' : c.cls || '' }, c.render(r))))))));
 }
 function titled(title, sub) { return [h('div', { class: 'cell-title' }, title), sub ? h('div', { class: 'cell-sub' }, sub) : null]; }
@@ -230,6 +280,7 @@ PAGES.overview = async root => {
 PAGES.plugins = async (root, sub = 'installed') => {
   const refresh = () => navigate('plugins', sub, true);
   root.append(pageHead('Plugins', 'Install, update, repair, enable and remove plugins at user, project or local scope.', [
+    btn('Export', () => exportDialog({ types: ['plugins'] }), { ic: 'download' }),
     btn('Refresh', async () => { await api('/api/plugins?refresh=1').catch(fail); refresh(); }, { ic: 'refresh' }),
   ]), tabs([['installed', 'Installed'], ['browse', 'Browse marketplaces']], sub, k => navigate('plugins', k)));
   const body = h('div', {}, loading()); root.append(body);
@@ -238,14 +289,52 @@ PAGES.plugins = async (root, sub = 'installed') => {
 
   const list = await api('/api/plugins');
   let q = '', scopeF = '', stateF = '';
+  const keyOf = p => `${p.id}|${p.scope}|${p.projectPath || ''}`;
+  const selected = state.pluginSelection instanceof Set ? state.pluginSelection : (state.pluginSelection = new Set());
+  for (const k of [...selected]) if (!list.some(p => keyOf(p) === k)) selected.delete(k); // drop removed installs
+  let visible = [];
   const search = h('input', { class: 'input', placeholder: 'Filter installed plugins…', oninput: e => { q = e.target.value.toLowerCase(); draw(); } });
   const scopeSel = h('select', { class: 'input', onchange: e => { scopeF = e.target.value; draw(); } }, h('option', { value: '' }, 'All scopes'), ['user', 'project', 'local'].map(s => h('option', { value: s }, s)));
   const stateSel = h('select', { class: 'input', onchange: e => { stateF = e.target.value; draw(); } }, h('option', { value: '' }, 'Enabled & disabled'), h('option', { value: 'on' }, 'Enabled'), h('option', { value: 'off' }, 'Disabled'));
   const holder = h('div', { class: 'card' });
-  fill(body, h('div', { class: 'toolbar' }, search, scopeSel, stateSel, h('span', { class: 'muted small right' }, `${list.length} installs`)), holder);
+  const bar = h('div', { class: 'bulkbar', role: 'region', 'aria-label': 'Bulk actions' });
+  fill(body, h('div', { class: 'toolbar' }, search, scopeSel, stateSel, h('span', { class: 'muted small right' }, `${list.length} installs`)), bar, holder);
+
+  const chosen = () => list.filter(p => selected.has(keyOf(p)));
+  const items = () => chosen().map(p => ({ id: p.id, scope: p.scope, projectPath: p.projectPath }));
+  const done = () => { selected.clear(); refresh(); };
+  async function bulkUninstall() {
+    const sel = chosen(); const n = sel.length;
+    const keep = h('input', { type: 'checkbox' });
+    const preview = h('div', { class: 'bulk-preview' }, sel.map(p => h('div', { class: 'row small' }, h('b', {}, p.name), scopeBadge(p.scope, p.projectPath), h('span', { class: 'faint' }, p.marketplace))));
+    const c = await confirmDanger({ title: `Uninstall ${n} plugin${n === 1 ? '' : 's'}?`, message: 'They are removed one after another in a single background job. If one fails, the rest still run; the job log shows each result.', expect: `uninstall ${n} plugins`, cta: `Uninstall ${n}`, extra: [preview, h('label', { class: 'row small' }, keep, 'Keep each plugin’s saved data')] });
+    if (c == null) return;
+    try { trackJob(await post('/api/plugins/uninstall-bulk', { items: items(), keepData: keep.checked, confirm: c }), done); } catch (e) { fail(e); }
+  }
+  async function bulkToggle(enabled) {
+    try { trackJob(await post('/api/plugins/toggle-bulk', { items: items(), enabled }), done); } catch (e) { fail(e); }
+  }
+  function drawBar() {
+    const n = selected.size;
+    bar.classList.toggle('on', n > 0);
+    if (!n) return fill(bar);
+    const hidden = chosen().filter(p => !visible.includes(p)).length;
+    fill(bar,
+      h('b', {}, `${n} selected`), hidden ? h('span', { class: 'small muted' }, `(${hidden} hidden by filters)`) : null,
+      h('span', { class: 'grow' }),
+      btn('Enable', () => bulkToggle(true), { cls: 'sm', role: 'operator' }),
+      btn('Disable', () => bulkToggle(false), { cls: 'sm', role: 'operator' }),
+      btn('Export selected', () => exportDialog({ types: ['plugins'], ids: [...selected], title: `Export ${n} plugin${n === 1 ? '' : 's'}` }), { cls: 'sm', ic: 'download' }),
+      btn(`Uninstall ${n}…`, bulkUninstall, { cls: 'sm danger', role: 'admin' }),
+      btn('Clear', () => { selected.clear(); draw(); }, { cls: 'sm ghost' }));
+  }
   function draw() {
-    const rows = list.filter(p => (!q || p.id.toLowerCase().includes(q)) && (!scopeF || p.scope === scopeF) && (!stateF || (stateF === 'on') === !!p.enabled));
+    visible = list.filter(p => (!q || p.id.toLowerCase().includes(q)) && (!scopeF || p.scope === scopeF) && (!stateF || (stateF === 'on') === !!p.enabled));
+    const nSel = visible.filter(p => selected.has(keyOf(p))).length;
+    const all = h('input', { type: 'checkbox', class: 'rowcheck', 'aria-label': 'Select all shown plugins', checked: visible.length > 0 && nSel === visible.length, onchange: e => { for (const p of visible) e.target.checked ? selected.add(keyOf(p)) : selected.delete(keyOf(p)); draw(); } });
+    all.indeterminate = nSel > 0 && nSel < visible.length;
     fill(holder, table([
+      { label: all, cls: 'check-cell', render: p => h('input', { type: 'checkbox', class: 'rowcheck', 'aria-label': `Select ${p.id} (${p.scope})`, checked: selected.has(keyOf(p)), onchange: e => { e.target.checked ? selected.add(keyOf(p)) : selected.delete(keyOf(p)); draw(); } }) },
       { label: 'Plugin', render: p => titled(p.name, p.marketplace) },
       { label: 'Version', render: p => h('span', { class: 'mono small' }, (p.version || '').slice(0, 18)) },
       { label: 'Scope', render: p => scopeBadge(p.scope, p.projectPath) },
@@ -253,7 +342,8 @@ PAGES.plugins = async (root, sub = 'installed') => {
       { label: 'Updated', render: p => h('span', { class: 'nowrap muted' }, ago(p.lastUpdated)) },
       { label: 'Enabled', render: p => gated('operator', h('input', { type: 'checkbox', class: 'switch', checked: !!p.enabled, 'aria-label': `Enable ${p.id}`, onchange: async e => { try { trackJob(await post(e.target.checked ? '/api/plugins/enable' : '/api/plugins/disable', { id: p.id, scope: p.scope, projectPath: p.projectPath }), refresh); } catch (err) { fail(err); e.target.checked = !e.target.checked; } } })) },
       { label: '', cls: 'actions-cell', render: p => [btn('Update', () => pluginAction('update', p, refresh), { cls: 'sm', role: 'operator' }), ' ', btn('Details', () => openPlugin(p, refresh), { cls: 'sm' })] },
-    ], rows, { onRow: p => openPlugin(p, refresh), empty: 'No plugins match.' }));
+    ], visible, { onRow: p => openPlugin(p, refresh), empty: 'No plugins match.', rowClass: p => selected.has(keyOf(p)) ? 'selected' : '' }));
+    drawBar();
   }
   draw();
 };
@@ -352,6 +442,7 @@ async function installDialog(id, presetScope = 'user', presetPath) {
 PAGES.marketplaces = async root => {
   const refresh = () => navigate('marketplaces', null, true);
   root.append(pageHead('Marketplaces', 'Plugin catalogs Claude Code installs from.', [
+    btn('Export', () => exportDialog({ types: ['marketplaces'] }), { ic: 'download' }),
     btn('Update all', async () => { try { trackJob(await post('/api/marketplaces/update', {}), refresh); } catch (e) { fail(e); } }, { role: 'operator', ic: 'refresh' }),
     btn('Add marketplace', addMarketplace, { role: 'operator', cls: 'primary', ic: 'plus' }),
   ]));
@@ -387,6 +478,7 @@ function addMarketplace() {
 PAGES.skills = async root => {
   const refresh = () => navigate('skills', null, true);
   root.append(pageHead('Skills', 'Your own skills (user & project scope) plus read-only skills bundled in plugins.', [
+    btn('Export', () => exportDialog({ types: ['skills'] }), { ic: 'download' }),
     btn('Install from source', () => installSkillDialog(refresh), { role: 'operator', ic: 'download' }),
     btn('New skill', () => newSkillDialog(refresh), { role: 'operator', cls: 'primary', ic: 'plus' }),
   ]));

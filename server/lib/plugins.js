@@ -113,6 +113,46 @@ function repair(session, { id, scope = 'user', projectPath }) {
   const script = `set -x; "${bin}" plugin uninstall "$1" --scope "$2" --keep-data -y; "${bin}" plugin install "$1" --scope "$2" -y`;
   return jobs.start({ title: `Repair ${id}`, cmd: 'bash', args: ['-c', script, 'repair', id, scope], cwd: cwdFor(scope, projectPath), session, action: 'plugin.repair', target: id, onDone: invalidate });
 }
+/**
+ * Bulk uninstall / enable / disable. Runs as ONE ordered shell job so the CLI never edits its config files concurrently.
+ * Every item is validated first; the ids, scopes and folders reach bash as positional arguments (never interpolated).
+ * A failure on one item is reported and the job moves on to the next.
+ */
+const BULK_MAX = 300;
+const BULK_SCRIPT = `
+bin="$1"; verb="$2"; extra="$3"; shift 3
+total=$(( $# / 3 )); n=0; fail=0
+while [ $# -ge 3 ]; do
+  n=$((n+1)); id="$1"; sc="$2"; dir="$3"; shift 3
+  echo "[$n/$total] $verb $id ($sc)"
+  if ( cd "$dir" && "$bin" plugin "$verb" "$id" --scope "$sc" $extra ); then echo "  ok"; else echo "  FAILED"; fail=$((fail+1)); fi
+done
+echo; echo "Done: $((total-fail)) succeeded, $fail failed of $total"
+[ "$fail" -eq 0 ]`;
+function bulk(session, { verb, items, keepData = false }) {
+  if (!Array.isArray(items) || !items.length) throw httpError(400, 'Select at least one plugin');
+  if (items.length > BULK_MAX) throw httpError(400, `At most ${BULK_MAX} plugins per batch`);
+  const seen = new Set(); const args = [];
+  for (const it of items) {
+    const { id, scope = 'user', projectPath } = it || {};
+    checkId(id); checkScope(scope, projectPath);
+    const key = `${id}|${scope}|${projectPath || ''}`;
+    if (seen.has(key)) continue; seen.add(key);
+    args.push(id, scope, cwdFor(scope, projectPath));
+  }
+  const n = args.length / 3;
+  const extra = verb === 'uninstall' ? `-y${keepData ? ' --keep-data' : ''}` : '';
+  const label = { uninstall: 'Uninstall', enable: 'Enable', disable: 'Disable' }[verb];
+  return jobs.start({
+    title: `${label} ${n} plugin${n === 1 ? '' : 's'}`, cmd: 'bash', args: ['-c', BULK_SCRIPT, 'bulk', process.env.CLAUDE_BIN || 'claude', verb, extra, ...args],
+    session, action: `plugin.${verb}.bulk`, target: [...seen].map(k => k.split('|').slice(0, 2).join(' ')).join(', ').slice(0, 2000),
+    onDone: invalidate, timeoutMs: Math.max(10, n) * 60 * 1000,
+    display: `claude plugin ${verb} ×${n}: ${[...seen].map(k => k.split('|')[0]).join(' ')}`.slice(0, 600),
+  });
+}
+const uninstallMany = (session, { items, keepData }) => bulk(session, { verb: 'uninstall', items, keepData });
+const setEnabledMany = (session, { items, enabled }) => bulk(session, { verb: enabled ? 'enable' : 'disable', items });
+
 function validate(session, { installPath }) {
   return jobs.start({ title: `Validate ${path.basename(installPath)}`, args: ['plugin', 'validate', installPath], session, action: 'plugin.validate', target: installPath });
 }
@@ -173,4 +213,4 @@ async function repairMarketplace(session, { name }) {
   return jobs.start({ title: `Repair marketplace ${name}`, cmd: 'bash', args: ['-c', `set -x; "${bin}" plugin marketplace remove "$1"; "${bin}" plugin marketplace add "$2"`, 'repair', name, checkSource(src)], session, action: 'marketplace.repair', target: name, onDone: invalidate });
 }
 
-module.exports = { warm, listInstalled, listAvailable, detail, install, uninstall, update, setEnabled, repair, validate, listMarketplaces, addMarketplace, removeMarketplace, updateMarketplace, repairMarketplace, invalidate, health };
+module.exports = { catalog, uninstallMany, setEnabledMany, warm, listInstalled, listAvailable, detail, install, uninstall, update, setEnabled, repair, validate, listMarketplaces, addMarketplace, removeMarketplace, updateMarketplace, repairMarketplace, invalidate, health };

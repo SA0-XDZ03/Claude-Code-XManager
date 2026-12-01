@@ -15,6 +15,7 @@ const claudeai = require('./lib/claudeai');
 const workspaces = require('./lib/workspaces');
 const security = require('./lib/security');
 const secops = require('./lib/secops');
+const inventory = require('./lib/inventory');
 const fsu = require('./lib/fsutil');
 const { httpError } = fsu;
 
@@ -74,6 +75,12 @@ r('POST', '/api/plugins/disable', 'operator', async ({ body, session }) => plugi
 r('POST', '/api/plugins/repair', 'operator', async ({ body, session }) => plugins.repair(session, body));
 r('POST', '/api/plugins/validate', 'operator', async ({ body, session }) => plugins.validate(session, body));
 r('POST', '/api/plugins/uninstall', 'admin', async ({ body, session }) => { confirm(body, body.id); return plugins.uninstall(session, body); });
+r('POST', '/api/plugins/uninstall-bulk', 'admin', async ({ body, session }) => {
+  const n = Array.isArray(body.items) ? body.items.length : 0;
+  confirm(body, `uninstall ${n} plugins`);
+  return plugins.uninstallMany(session, body);
+});
+r('POST', '/api/plugins/toggle-bulk', 'operator', async ({ body, session }) => plugins.setEnabledMany(session, { items: body.items, enabled: !!body.enabled }));
 
 // Marketplaces
 r('GET', '/api/marketplaces', 'viewer', async () => plugins.listMarketplaces());
@@ -160,6 +167,14 @@ r('POST', '/api/security/policy', 'admin', async ({ body, session }) => { const 
 r('GET', '/api/security/audit', 'viewer', async ({ query }) => audit.read(Number(query.get('limit') || 500)));
 r('GET', '/api/security/posture', 'viewer', async ({ query }) => secops.posture({ force: query.get('refresh') === '1' }));
 r('GET', '/api/security/item', 'viewer', async ({ query }) => secops.detail(query.get('id'), query.get('refresh') === '1'));
+/* Inventory export: plugins (with sub-agents, commands, skills, hooks, MCP), skills, marketplaces, catalog. */
+r('POST', '/api/export', 'viewer', async ({ body, res, session }) => {
+  const types = Array.isArray(body.types) ? body.types : [];
+  const ids = Array.isArray(body.ids) ? body.ids.filter(x => typeof x === 'string').slice(0, 2000) : null;
+  const out = await inventory.exportInventory({ types, format: body.format || 'json', skillFiles: !!body.skillFiles, ids });
+  await audit.log(session, 'inventory.export', types.join(','), 'ok', `${out.filename}${ids ? ` (${ids.length} selected)` : ''}`);
+  send(res, 200, out.body, { 'Content-Type': out.type, 'Content-Disposition': `attachment; filename="${out.filename}"` });
+});
 r('GET', '/api/security/report', 'viewer', async ({ query, res }) => {
   const { item, markdown } = await secops.report(query.get('id'));
   if (query.get('format') === 'json') { const d = await secops.detail(query.get('id')); return send(res, 200, JSON.stringify(d, null, 2), { 'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename="security-${item.name.replace(/[^\w.-]+/g, '_')}.json"` }); }

@@ -358,3 +358,14 @@ ul.explain { margin: 0 0 8px; padding-left: 18px; } ul.explain li { margin: 3px 
 textarea.note { min-height: 110px; resize: vertical; width: 100%; }
 td.item-cell { min-width: 280px; }
 .tags-cell { width: 150px; margin: 0; }
+
+/* ============ Bulk selection & export ============ */
+th.check-cell, td.check-cell { width: 36px; padding-right: 0; }
+input.rowcheck { width: 16px; height: 16px; accent-color: var(--accent-strong, var(--accent)); cursor: pointer; vertical-align: middle; }
+table.t tr.selected td { background: var(--accent-soft); }
+.bulkbar { display: none; }
+.bulkbar.on { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; position: sticky; top: 8px; z-index: 5; margin-bottom: 12px; padding: 10px 14px; border-radius: 12px; background: var(--panel); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); box-shadow: 0 6px 20px rgba(0,0,0,.08); animation: slide-down .14s ease-out; }
+@keyframes slide-down { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.bulk-preview { max-height: 220px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 8px 0 12px; display: flex; flex-direction: column; gap: 6px; }
+label.check-row { cursor: pointer; align-items: flex-start; }
+label.check-row input[type=checkbox] { margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent-strong, var(--accent)); }
